@@ -3,7 +3,8 @@ import type { PoolClient } from 'pg';
 import { calculateSuggestedMaxPrice, evaluateOffer } from '../domain/pricing-engine.js';
 import {
   type MarketLevel,
-  scrapePublicPriceUrl,
+  scrapeAllPublicPrices,
+  SUPPORTED_COMMODITIES,
   validateObservation,
 } from '../market/importer.js';
 import { pool } from './pool.js';
@@ -14,15 +15,36 @@ export type OfferStatus =
   | 'ACCEPTED_CONDITIONAL'
   | 'REJECTED';
 
+export interface CommoditySummaryItem {
+  code: string;
+  name: string;
+  requirementId: string;
+  targetKg: number;
+  approvedKg: number;
+  heldKg: number;
+  remainingKg: number;
+  initialPriceIdr: number;
+  selfDeliveryBonusIdr: number;
+  qualityCriteria: string;
+  marketPriceIdr: number;
+  observedDate: string;
+  marketLevel: string;
+  source: string;
+  validationStatus: string;
+}
+
 export interface DashboardSummary {
   isDemoData: boolean;
+  selectedCommodityCode: string;
   organization: {
     name: string;
     regionCode: string;
     timezone: string;
   };
+  commodities: CommoditySummaryItem[];
   requirement: {
     id: string;
+    commodityCode: string;
     commodityName: string;
     periodLabel: string;
     targetKg: number;
@@ -65,6 +87,8 @@ export interface DashboardSummary {
   };
   offers: Array<{
     id: string;
+    commodityCode: string;
+    commodityName: string;
     farmerName: string;
     location: string;
     quantityKg: number;
@@ -99,15 +123,197 @@ export interface DashboardSummary {
 
 const DEMO_ORG_ID = '11111111-1111-4111-8111-111111111111';
 const DEMO_USER_ID = '22222222-2222-4222-8222-222222222222';
-const DEMO_REQ_ID = '33333333-3333-4333-8333-333333333333';
-const DEMO_POLICY_ID = '44444444-4444-4444-8444-444444444444';
 const DEMO_FARMER_1 = '55555555-5555-4555-8555-555555555501';
 const DEMO_FARMER_2 = '55555555-5555-4555-8555-555555555502';
 const DEMO_FARMER_3 = '55555555-5555-4555-8555-555555555503';
 const DEMO_OFFER_1 = '66666666-6666-4666-8666-666666666601';
 const DEMO_OFFER_2 = '66666666-6666-4666-8666-666666666602';
 const DEMO_OFFER_3 = '66666666-6666-4666-8666-666666666603';
-const COMMODITY_CODE = 'CABAI_MERAH_KERITING';
+
+interface CommoditySeedConfig {
+  code: string;
+  reqId: string;
+  policyId: string;
+  targetKg: number;
+  budgetIdr: number;
+  estSellIdr: number;
+  handlingIdr: number;
+  transportIdr: number;
+  shrinkagePct: number;
+  marginIdr: number;
+  initialPriceIdr: number;
+  maxPriceIdr: number;
+  concessionStepIdr: number;
+  selfDeliveryBonusIdr: number;
+  fallbackMarketIdr: number;
+  qualityCriteria: string;
+}
+
+const COMMODITY_SEEDS: CommoditySeedConfig[] = [
+  {
+    code: 'CABAI_MERAH_KERITING',
+    reqId: '33333333-3333-4333-8333-333333333333',
+    policyId: '44444444-4444-4444-8444-444444444444',
+    targetKg: 500,
+    budgetIdr: 20_000_000,
+    estSellIdr: 48000,
+    handlingIdr: 1500,
+    transportIdr: 2000,
+    shrinkagePct: 5,
+    marginIdr: 2000,
+    initialPriceIdr: 36000,
+    maxPriceIdr: 40000,
+    concessionStepIdr: 1000,
+    selfDeliveryBonusIdr: 1500,
+    fallbackMarketIdr: 53037,
+    qualityCriteria: 'Segar, kering permukaan, tidak busuk, petikan pagi atau sore',
+  },
+  {
+    code: 'CABAI_RAWIT_MERAH',
+    reqId: '33333333-3333-4333-8333-333333333302',
+    policyId: '44444444-4444-4444-8444-444444444402',
+    targetKg: 300,
+    budgetIdr: 18_000_000,
+    estSellIdr: 68000,
+    handlingIdr: 1500,
+    transportIdr: 2000,
+    shrinkagePct: 5,
+    marginIdr: 2500,
+    initialPriceIdr: 54000,
+    maxPriceIdr: 58500,
+    concessionStepIdr: 1000,
+    selfDeliveryBonusIdr: 1500,
+    fallbackMarketIdr: 70457,
+    qualityCriteria: 'Merah merata, tangkai utuh, tidak basah atau busuk',
+  },
+  {
+    code: 'BAWANG_MERAH',
+    reqId: '33333333-3333-4333-8333-333333333303',
+    policyId: '44444444-4444-4444-8444-444444444403',
+    targetKg: 600,
+    budgetIdr: 16_000_000,
+    estSellIdr: 30000,
+    handlingIdr: 1000,
+    transportIdr: 1500,
+    shrinkagePct: 4,
+    marginIdr: 1500,
+    initialPriceIdr: 22000,
+    maxPriceIdr: 24500,
+    concessionStepIdr: 500,
+    selfDeliveryBonusIdr: 1000,
+    fallbackMarketIdr: 30387,
+    qualityCriteria: 'Umbi padat, kulit kering (rosol), tidak bertunas atau busuk',
+  },
+  {
+    code: 'TOMAT',
+    reqId: '33333333-3333-4333-8333-333333333304',
+    policyId: '44444444-4444-4444-8444-444444444404',
+    targetKg: 800,
+    budgetIdr: 8_000_000,
+    estSellIdr: 11500,
+    handlingIdr: 500,
+    transportIdr: 1000,
+    shrinkagePct: 6,
+    marginIdr: 1000,
+    initialPriceIdr: 7000,
+    maxPriceIdr: 8500,
+    concessionStepIdr: 500,
+    selfDeliveryBonusIdr: 500,
+    fallbackMarketIdr: 11683,
+    qualityCriteria: 'Matang 70 sampai 80 persen, kulit mulus, tidak pecah atau lembek',
+  },
+  {
+    code: 'KENTANG',
+    reqId: '33333333-3333-4333-8333-333333333305',
+    policyId: '44444444-4444-4444-8444-444444444405',
+    targetKg: 1000,
+    budgetIdr: 14_000_000,
+    estSellIdr: 16000,
+    handlingIdr: 500,
+    transportIdr: 1000,
+    shrinkagePct: 3,
+    marginIdr: 1000,
+    initialPriceIdr: 11500,
+    maxPriceIdr: 13000,
+    concessionStepIdr: 500,
+    selfDeliveryBonusIdr: 500,
+    fallbackMarketIdr: 15951,
+    qualityCriteria: 'Grade AB, bersih dari tanah basah, tidak hijau atau berlubang',
+  },
+  {
+    code: 'WORTEL',
+    reqId: '33333333-3333-4333-8333-333333333306',
+    policyId: '44444444-4444-4444-8444-444444444406',
+    targetKg: 700,
+    budgetIdr: 9_500_000,
+    estSellIdr: 15500,
+    handlingIdr: 500,
+    transportIdr: 1000,
+    shrinkagePct: 4,
+    marginIdr: 1000,
+    initialPriceIdr: 10500,
+    maxPriceIdr: 12000,
+    concessionStepIdr: 500,
+    selfDeliveryBonusIdr: 500,
+    fallbackMarketIdr: 15598,
+    qualityCriteria: 'Segar, lurus, warna oranye cerah, tidak patah atau bercabang',
+  },
+  {
+    code: 'KOL_KUBIS',
+    reqId: '33333333-3333-4333-8333-333333333307',
+    policyId: '44444444-4444-4444-8444-444444444407',
+    targetKg: 900,
+    budgetIdr: 9_000_000,
+    estSellIdr: 12500,
+    handlingIdr: 500,
+    transportIdr: 1000,
+    shrinkagePct: 5,
+    marginIdr: 1000,
+    initialPriceIdr: 8000,
+    maxPriceIdr: 9500,
+    concessionStepIdr: 500,
+    selfDeliveryBonusIdr: 500,
+    fallbackMarketIdr: 12786,
+    qualityCriteria: 'Krop padat, daun luar bersih, bebas ulat dan busuk basah',
+  },
+  {
+    code: 'BUNCIS',
+    reqId: '33333333-3333-4333-8333-333333333308',
+    policyId: '44444444-4444-4444-8444-444444444408',
+    targetKg: 400,
+    budgetIdr: 6_000_000,
+    estSellIdr: 17500,
+    handlingIdr: 700,
+    transportIdr: 1000,
+    shrinkagePct: 5,
+    marginIdr: 1200,
+    initialPriceIdr: 12000,
+    maxPriceIdr: 13500,
+    concessionStepIdr: 500,
+    selfDeliveryBonusIdr: 500,
+    fallbackMarketIdr: 17632,
+    qualityCriteria: 'Muda, renyah, polong hijau seragam, tidak tua atau berbintik',
+  },
+];
+
+const DEFAULT_COMMODITY_CODE = 'CABAI_MERAH_KERITING';
+
+export function resolveCommodityCode(raw?: string): string {
+  if (!raw || !raw.trim()) return DEFAULT_COMMODITY_CODE;
+  const cleaned = raw.trim().toUpperCase().replace(/[\s/-]+/g, '_');
+  const exact = SUPPORTED_COMMODITIES.find((c) => c.code === cleaned);
+  if (exact) return exact.code;
+  const byPattern = SUPPORTED_COMMODITIES.find(
+    (c) => c.pattern.test(raw) || c.aliases.some((a) => raw.toLowerCase().includes(a))
+  );
+  return byPattern?.code ?? DEFAULT_COMMODITY_CODE;
+}
+
+function getSeedConfig(commodityCode: string): CommoditySeedConfig {
+  return (
+    COMMODITY_SEEDS.find((s) => s.code === commodityCode) ?? COMMODITY_SEEDS[0]!
+  );
+}
 
 async function seedDemoWithinClient(client: PoolClient): Promise<void> {
   await client.query(
@@ -129,40 +335,61 @@ async function seedDemoWithinClient(client: PoolClient): Promise<void> {
     [DEMO_USER_ID, DEMO_ORG_ID]
   );
 
-  await client.query(
-    `INSERT INTO commodities (code, standard_name, aliases, base_unit)
-     VALUES ($1, 'Cabai Merah Keriting', '["cabai keriting", "cabe merah keriting"]'::jsonb, 'kg')
-     ON CONFLICT (code) DO NOTHING`,
-    [COMMODITY_CODE]
-  );
+  for (const def of SUPPORTED_COMMODITIES) {
+    await client.query(
+      `INSERT INTO commodities (code, standard_name, aliases, base_unit)
+       VALUES ($1, $2, $3::jsonb, 'kg')
+       ON CONFLICT (code) DO NOTHING`,
+      [def.code, def.standardName, JSON.stringify(def.aliases)]
+    );
+  }
 
-  await client.query(
-    `INSERT INTO market_observations
-      (source, source_url, observed_date, commodity_code, source_commodity_name, region_code, market_level, unit, price_idr, validation_status)
-     VALUES
-      ('Dataset Contoh Lokal (Fallback, belum terhubung API PIHPS resmi)', 'https://www.bi.go.id/hargapangan', '2026-12-12', $1, 'Cabai Merah Keriting', 'ID-DEMO-01', 'WHOLESALE', 'kg', 46000, 'DEMO')
-     ON CONFLICT (source, observed_date, commodity_code, region_code, market_level, unit) DO NOTHING`,
-    [COMMODITY_CODE]
-  );
+  for (const seed of COMMODITY_SEEDS) {
+    const def = SUPPORTED_COMMODITIES.find((c) => c.code === seed.code)!;
+    const shrinkageReserve = Math.ceil((seed.estSellIdr * seed.shrinkagePct) / 100);
 
-  await client.query(
-    `INSERT INTO purchase_requirements (id, organization_id, commodity_code, period_start, period_end, target_kg, budget_idr, status)
-     VALUES ($1, $2, $3, '2026-12-12', '2026-12-14', 500.000, 20000000, 'ACTIVE')
-     ON CONFLICT (id) DO NOTHING`,
-    [DEMO_REQ_ID, DEMO_ORG_ID, COMMODITY_CODE]
-  );
+    await client.query(
+      `INSERT INTO market_observations
+        (source, source_url, observed_date, commodity_code, source_commodity_name, region_code, market_level, unit, price_idr, validation_status)
+       VALUES
+        ('Dataset Awal (Menunggu Web Scraping)', 'https://siskaperbapo.jatimprov.go.id/', '2026-12-13', $1, $2, 'ID-DEMO-01', 'RETAIL', 'kg', $3, 'DEMO')
+       ON CONFLICT (source, observed_date, commodity_code, region_code, market_level, unit) DO NOTHING`,
+      [seed.code, def.standardName, seed.fallbackMarketIdr]
+    );
 
-  await client.query(
-    `INSERT INTO purchase_policies
-      (id, requirement_id, version, initial_price_idr, max_price_idr, concession_step_idr, self_delivery_bonus_idr,
-       handling_cost_idr, transport_cost_idr, shrinkage_reserve_idr, target_margin_idr, estimated_selling_price_idr,
-       shrinkage_percent, quality_criteria, reservation_ttl_minutes, is_active, activated_by, activated_at)
-     VALUES
-      ($1, $2, 1, 36000, 40000, 1000, 1500, 1500, 2000, 2400, 2000, 48000, 5.0,
-       'Segar, kering permukaan, tidak busuk, petikan pagi atau sore', 30, TRUE, $3, '2026-12-12T00:00:00Z')
-     ON CONFLICT (id) DO NOTHING`,
-    [DEMO_POLICY_ID, DEMO_REQ_ID, DEMO_USER_ID]
-  );
+    await client.query(
+      `INSERT INTO purchase_requirements (id, organization_id, commodity_code, period_start, period_end, target_kg, budget_idr, status)
+       VALUES ($1, $2, $3, '2026-12-12', '2026-12-14', $4, $5, 'ACTIVE')
+       ON CONFLICT (id) DO NOTHING`,
+      [seed.reqId, DEMO_ORG_ID, seed.code, seed.targetKg, seed.budgetIdr]
+    );
+
+    await client.query(
+      `INSERT INTO purchase_policies
+        (id, requirement_id, version, initial_price_idr, max_price_idr, concession_step_idr, self_delivery_bonus_idr,
+         handling_cost_idr, transport_cost_idr, shrinkage_reserve_idr, target_margin_idr, estimated_selling_price_idr,
+         shrinkage_percent, quality_criteria, reservation_ttl_minutes, is_active, activated_by, activated_at)
+       VALUES
+        ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 30, TRUE, $14, '2026-12-12T00:00:00Z')
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        seed.policyId,
+        seed.reqId,
+        seed.initialPriceIdr,
+        seed.maxPriceIdr,
+        seed.concessionStepIdr,
+        seed.selfDeliveryBonusIdr,
+        seed.handlingIdr,
+        seed.transportIdr,
+        shrinkageReserve,
+        seed.marginIdr,
+        seed.estSellIdr,
+        seed.shrinkagePct,
+        seed.qualityCriteria,
+        DEMO_USER_ID,
+      ]
+    );
+  }
 
   const farmers = [
     [DEMO_FARMER_1, 'Pak Slamet (DEMO)', '+62812****0001', 'demo-hash-1', 'Desa Sumber Makmur'],
@@ -179,6 +406,7 @@ async function seedDemoWithinClient(client: PoolClient): Promise<void> {
     );
   }
 
+  const defaultReqId = COMMODITY_SEEDS[0]!.reqId;
   await client.query(
     `INSERT INTO offers
       (id, organization_id, farmer_id, requirement_id, status, quantity_kg, price_per_kg_idr, transport_mode, ready_date, quality_notes, idempotency_key)
@@ -186,7 +414,7 @@ async function seedDemoWithinClient(client: PoolClient): Promise<void> {
       ($1, $2, $3, $4, 'PENDING_APPROVAL', 100.000, 37500, 'SELF_DELIVERY', '2026-12-13',
        'Petani menawarkan 1 kuintal (100 kg), antar sendiri besok pagi. Sudah konfirmasi lewat telepon.', 'demo-offer-1')
      ON CONFLICT (id) DO NOTHING`,
-    [DEMO_OFFER_1, DEMO_ORG_ID, DEMO_FARMER_1, DEMO_REQ_ID]
+    [DEMO_OFFER_1, DEMO_ORG_ID, DEMO_FARMER_1, defaultReqId]
   );
 
   await client.query(
@@ -197,7 +425,7 @@ async function seedDemoWithinClient(client: PoolClient): Promise<void> {
        'Petani meminta Rp 42.000/kg untuk 80 kg dengan penjemputan. Melebihi batas kebijakan aktif sehingga tidak menahan kapasitas.',
        'Permintaan harga melebihi batas kebijakan versi 1.', 'demo-offer-2')
      ON CONFLICT (id) DO NOTHING`,
-    [DEMO_OFFER_2, DEMO_ORG_ID, DEMO_FARMER_2, DEMO_REQ_ID]
+    [DEMO_OFFER_2, DEMO_ORG_ID, DEMO_FARMER_2, defaultReqId]
   );
 
   await client.query(
@@ -207,7 +435,7 @@ async function seedDemoWithinClient(client: PoolClient): Promise<void> {
       ($1, $2, $3, $4, 'ACCEPTED_CONDITIONAL', 150.000, 37000, 'SELF_DELIVERY', '2026-12-12',
        'Disetujui bersyarat untuk 150 kg, menunggu pemeriksaan mutu dan timbang aktual saat barang tiba.', 'demo-offer-3')
      ON CONFLICT (id) DO NOTHING`,
-    [DEMO_OFFER_3, DEMO_ORG_ID, DEMO_FARMER_3, DEMO_REQ_ID]
+    [DEMO_OFFER_3, DEMO_ORG_ID, DEMO_FARMER_3, defaultReqId]
   );
 
   await client.query(
@@ -216,7 +444,7 @@ async function seedDemoWithinClient(client: PoolClient): Promise<void> {
       ($1, $2, 100.000, 3750000, NOW() + INTERVAL '30 minutes', 'HELD'),
       ($3, $2, 150.000, 5550000, NOW() + INTERVAL '1 day', 'ALLOCATED')
      ON CONFLICT (offer_id) DO NOTHING`,
-    [DEMO_OFFER_1, DEMO_REQ_ID, DEMO_OFFER_3]
+    [DEMO_OFFER_1, defaultReqId, DEMO_OFFER_3]
   );
 
   const existingAudits = await client.query(
@@ -228,10 +456,10 @@ async function seedDemoWithinClient(client: PoolClient): Promise<void> {
       `INSERT INTO audit_events (organization_id, actor_type, actor_id, event_type, entity_type, entity_id, policy_version, payload)
        VALUES
         ($1, 'OPERATOR', 'Operator (DEMO)', 'POLICY_ACTIVATED', 'purchase_requirement', $2, 1,
-         '{"detail": "Kebijakan versi 1 diaktifkan: harga awal Rp 36.000/kg, batas Rp 40.000/kg."}'::jsonb),
+         '{"detail": "Kebijakan versi 1 diaktifkan untuk 8 komoditas sayuran aktif."}'::jsonb),
         ($1, 'OPERATOR', 'Operator (DEMO)', 'OFFER_ACCEPTED_CONDITIONAL', 'offer', $3, 1,
          '{"detail": "Menyetujui penawaran 150 kg dari Pak Hendra (DEMO) dengan syarat pemeriksaan mutu."}'::jsonb)`,
-      [DEMO_ORG_ID, DEMO_REQ_ID, DEMO_OFFER_3]
+      [DEMO_ORG_ID, defaultReqId, DEMO_OFFER_3]
     );
   }
 }
@@ -240,8 +468,12 @@ export async function ensureDemoSeeded(): Promise<void> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const orgCheck = await client.query('SELECT 1 FROM organizations WHERE id = $1', [DEMO_ORG_ID]);
-    if (orgCheck.rowCount === 0) {
+    // Always ensure all 8 commodities and their requirements/policies exist (idempotent ON CONFLICT DO NOTHING)
+    const countRes = await client.query<{ cnt: number }>(
+      'SELECT COUNT(*)::int AS cnt FROM purchase_requirements WHERE organization_id = $1',
+      [DEMO_ORG_ID]
+    );
+    if ((countRes.rows[0]?.cnt ?? 0) < COMMODITY_SEEDS.length) {
       await seedDemoWithinClient(client);
     }
     await client.query('COMMIT');
@@ -257,12 +489,21 @@ export async function resetDemoData(): Promise<DashboardSummary> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Delete only demo organization data so real operational data is never touched (FR-13)
     await client.query('DELETE FROM audit_events WHERE organization_id = $1', [DEMO_ORG_ID]);
-    await client.query('DELETE FROM capacity_reservations WHERE requirement_id = $1', [DEMO_REQ_ID]);
+    await client.query(
+      `DELETE FROM capacity_reservations
+       WHERE requirement_id IN (SELECT id FROM purchase_requirements WHERE organization_id = $1)`,
+      [DEMO_ORG_ID]
+    );
     await client.query('DELETE FROM offers WHERE organization_id = $1', [DEMO_ORG_ID]);
-    await client.query('DELETE FROM purchase_policies WHERE requirement_id = $1', [DEMO_REQ_ID]);
-    await client.query('DELETE FROM purchase_requirements WHERE id = $1', [DEMO_REQ_ID]);
+    await client.query(
+      `DELETE FROM purchase_policies
+       WHERE requirement_id IN (SELECT id FROM purchase_requirements WHERE organization_id = $1)`,
+      [DEMO_ORG_ID]
+    );
+    await client.query('DELETE FROM purchase_requirements WHERE organization_id = $1', [
+      DEMO_ORG_ID,
+    ]);
     await client.query('DELETE FROM farmers WHERE organization_id = $1', [DEMO_ORG_ID]);
     await client.query('DELETE FROM users WHERE organization_id = $1', [DEMO_ORG_ID]);
     await client.query('DELETE FROM organizations WHERE id = $1', [DEMO_ORG_ID]);
@@ -277,8 +518,10 @@ export async function resetDemoData(): Promise<DashboardSummary> {
   return getDashboardSummary();
 }
 
-export async function getDashboardSummary(): Promise<DashboardSummary> {
+export async function getDashboardSummary(rawCommodityCode?: string): Promise<DashboardSummary> {
   await ensureDemoSeeded();
+  const selectedCode = resolveCommodityCode(rawCommodityCode);
+  const selectedSeed = getSeedConfig(selectedCode);
 
   const orgRes = await pool.query(
     'SELECT id, name, region_code, timezone, is_demo FROM organizations WHERE id = $1',
@@ -286,33 +529,94 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
   );
   const org = orgRes.rows[0];
 
-  const reqRes = await pool.query(
-    `SELECT pr.id, pr.target_kg, pr.budget_idr, pr.status, pr.period_start, pr.period_end, c.standard_name
+  const allReqRes = await pool.query(
+    `SELECT pr.id, pr.commodity_code, c.standard_name, pr.target_kg, pr.budget_idr, pr.status,
+            pp.initial_price_idr, pp.self_delivery_bonus_idr, pp.quality_criteria,
+            COALESCE(SUM(CASE WHEN cr.status = 'ALLOCATED' THEN cr.quantity_kg ELSE 0 END), 0)::float8 AS approved_kg,
+            COALESCE(SUM(CASE WHEN cr.status = 'HELD' THEN cr.quantity_kg ELSE 0 END), 0)::float8 AS held_kg,
+            COALESCE(SUM(CASE WHEN cr.status = 'ALLOCATED' THEN cr.amount_idr ELSE 0 END), 0)::bigint AS spent_idr,
+            COALESCE(SUM(CASE WHEN cr.status = 'HELD' THEN cr.amount_idr ELSE 0 END), 0)::bigint AS held_budget_idr
      FROM purchase_requirements pr
      JOIN commodities c ON c.code = pr.commodity_code
-     WHERE pr.id = $1`,
-    [DEMO_REQ_ID]
+     JOIN purchase_policies pp ON pp.requirement_id = pr.id AND pp.is_active = TRUE
+     LEFT JOIN capacity_reservations cr ON cr.requirement_id = pr.id
+     WHERE pr.organization_id = $1
+     GROUP BY pr.id, pr.commodity_code, c.standard_name, pr.target_kg, pr.budget_idr, pr.status,
+              pp.initial_price_idr, pp.self_delivery_bonus_idr, pp.quality_criteria`,
+    [DEMO_ORG_ID]
   );
-  const reqRow = reqRes.rows[0];
 
-  const capRes = await pool.query(
-    `SELECT
-       COALESCE(SUM(CASE WHEN status = 'ALLOCATED' THEN quantity_kg ELSE 0 END), 0)::float8 AS approved_kg,
-       COALESCE(SUM(CASE WHEN status = 'HELD' THEN quantity_kg ELSE 0 END), 0)::float8 AS held_kg,
-       COALESCE(SUM(CASE WHEN status = 'ALLOCATED' THEN amount_idr ELSE 0 END), 0)::bigint AS spent_idr,
-       COALESCE(SUM(CASE WHEN status = 'HELD' THEN amount_idr ELSE 0 END), 0)::bigint AS held_budget_idr
-     FROM capacity_reservations
-     WHERE requirement_id = $1`,
-    [DEMO_REQ_ID]
+  const latestMarketByCode = new Map<
+    string,
+    {
+      source: string;
+      source_url: string;
+      observed_date: string;
+      fetched_at: string;
+      market_level: 'PRODUCER' | 'WHOLESALE' | 'RETAIL';
+      unit: string;
+      price_idr: number;
+      validation_status: string;
+    }
+  >();
+
+  const marketAllRes = await pool.query(
+    `SELECT DISTINCT ON (commodity_code)
+            commodity_code, source, source_url, observed_date::text AS observed_date, fetched_at,
+            market_level, unit, price_idr, validation_status
+     FROM market_observations
+     WHERE region_code = $1 AND validation_status IN ('VALID', 'DEMO')
+     ORDER BY commodity_code,
+              CASE WHEN validation_status = 'VALID' THEN 0 ELSE 1 END,
+              observed_date DESC, fetched_at DESC`,
+    [org.region_code]
   );
-  const cap = capRes.rows[0];
 
-  const targetKg = Number(reqRow.target_kg);
-  const approvedKg = Number(cap.approved_kg);
-  const heldKg = Number(cap.held_kg);
-  const budgetIdr = Number(reqRow.budget_idr);
-  const spentIdr = Number(cap.spent_idr);
-  const heldBudgetIdr = Number(cap.held_budget_idr);
+  for (const row of marketAllRes.rows) {
+    latestMarketByCode.set(row.commodity_code, {
+      source: row.source,
+      source_url: row.source_url,
+      observed_date: row.observed_date,
+      fetched_at: row.fetched_at,
+      market_level: row.market_level,
+      unit: row.unit,
+      price_idr: Number(row.price_idr),
+      validation_status: row.validation_status,
+    });
+  }
+
+  const commodities: CommoditySummaryItem[] = COMMODITY_SEEDS.map((seed) => {
+    const reqRow = allReqRes.rows.find((r) => r.commodity_code === seed.code);
+    const mkt = latestMarketByCode.get(seed.code);
+    const targetKg = Number(reqRow?.target_kg ?? seed.targetKg);
+    const approvedKg = Number(reqRow?.approved_kg ?? 0);
+    const heldKg = Number(reqRow?.held_kg ?? 0);
+    return {
+      code: seed.code,
+      name: reqRow?.standard_name ?? seed.code,
+      requirementId: reqRow?.id ?? seed.reqId,
+      targetKg,
+      approvedKg,
+      heldKg,
+      remainingKg: Math.max(0, targetKg - approvedKg - heldKg),
+      initialPriceIdr: Number(reqRow?.initial_price_idr ?? seed.initialPriceIdr),
+      selfDeliveryBonusIdr: Number(reqRow?.self_delivery_bonus_idr ?? seed.selfDeliveryBonusIdr),
+      qualityCriteria: reqRow?.quality_criteria ?? seed.qualityCriteria,
+      marketPriceIdr: mkt?.price_idr ?? seed.fallbackMarketIdr,
+      observedDate: mkt?.observed_date ?? '2026-12-13',
+      marketLevel: mkt?.market_level ?? 'RETAIL',
+      source: mkt?.source ?? 'Dataset Awal',
+      validationStatus: mkt?.validation_status ?? 'DEMO',
+    };
+  });
+
+  const activeReqRow = allReqRes.rows.find((r) => r.commodity_code === selectedCode)!;
+  const targetKg = Number(activeReqRow.target_kg);
+  const approvedKg = Number(activeReqRow.approved_kg);
+  const heldKg = Number(activeReqRow.held_kg);
+  const budgetIdr = Number(activeReqRow.budget_idr);
+  const spentIdr = Number(activeReqRow.spent_idr);
+  const heldBudgetIdr = Number(activeReqRow.held_budget_idr);
 
   const policyRes = await pool.query(
     `SELECT version, initial_price_idr, max_price_idr, concession_step_idr, self_delivery_bonus_idr,
@@ -322,32 +626,26 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
      WHERE requirement_id = $1 AND is_active = TRUE
      ORDER BY version DESC
      LIMIT 1`,
-    [DEMO_REQ_ID]
+    [selectedSeed.reqId]
   );
   const pol = policyRes.rows[0];
 
-  const marketRes = await pool.query(
-    `SELECT source, source_url, observed_date::text AS observed_date, fetched_at, region_code,
-            market_level, unit, price_idr, validation_status
-     FROM market_observations
-     WHERE commodity_code = $1 AND region_code = $2 AND validation_status IN ('VALID', 'DEMO')
-     ORDER BY CASE WHEN validation_status = 'VALID' THEN 0 ELSE 1 END, observed_date DESC, fetched_at DESC
-     LIMIT 1`,
-    [COMMODITY_CODE, org.region_code]
-  );
-  const mkt = marketRes.rows[0];
+  const mkt = latestMarketByCode.get(selectedCode)!;
   const staleHours = Number(process.env.PRICE_STALE_HOURS ?? 48);
   const ageHours = (Date.now() - new Date(mkt.fetched_at).getTime()) / (1000 * 60 * 60);
 
   const offersRes = await pool.query(
-    `SELECT o.id, f.name AS farmer_name, f.location, o.quantity_kg::float8 AS quantity_kg,
+    `SELECT o.id, pr.commodity_code, c.standard_name AS commodity_name,
+            f.name AS farmer_name, f.location, o.quantity_kg::float8 AS quantity_kg,
             o.price_per_kg_idr, o.transport_mode, o.status, o.ready_date::text AS ready_date,
             o.quality_notes, o.exception_reason
      FROM offers o
      JOIN farmers f ON f.id = o.farmer_id
-     WHERE o.requirement_id = $1 AND o.status <> 'DRAFT'
+     JOIN purchase_requirements pr ON pr.id = o.requirement_id
+     JOIN commodities c ON c.code = pr.commodity_code
+     WHERE o.organization_id = $1 AND o.status <> 'DRAFT'
      ORDER BY o.created_at DESC`,
-    [DEMO_REQ_ID]
+    [DEMO_ORG_ID]
   );
 
   const auditRes = await pool.query(
@@ -368,14 +666,17 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
 
   return {
     isDemoData: Boolean(org.is_demo),
+    selectedCommodityCode: selectedCode,
     organization: {
       name: org.name,
       regionCode: org.region_code,
       timezone: org.timezone,
     },
+    commodities,
     requirement: {
-      id: reqRow.id,
-      commodityName: reqRow.standard_name,
+      id: activeReqRow.id,
+      commodityCode: selectedCode,
+      commodityName: activeReqRow.standard_name,
       periodLabel: '12 sampai 14 Desember 2026',
       targetKg,
       approvedKg,
@@ -385,7 +686,7 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
       spentIdr,
       heldBudgetIdr,
       remainingBudgetIdr: Math.max(0, budgetIdr - spentIdr - heldBudgetIdr),
-      status: reqRow.status,
+      status: activeReqRow.status,
     },
     marketReference: {
       source: mkt.source,
@@ -419,6 +720,8 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
     },
     offers: offersRes.rows.map((row) => ({
       id: row.id,
+      commodityCode: row.commodity_code,
+      commodityName: row.commodity_name,
       farmerName: row.farmer_name,
       location: row.location ?? 'Wilayah Contoh',
       quantityKg: Number(row.quantity_kg),
@@ -461,37 +764,50 @@ export async function decideOffer(
 ): Promise<DashboardSummary> {
   await ensureDemoSeeded();
   const client = await pool.connect();
+  let commodityCode = DEFAULT_COMMODITY_CODE;
 
   try {
     await client.query('BEGIN');
 
-    // Lock requirement row first so concurrent decisions/calls cannot overbook capacity (FR-09)
-    const reqLock = await client.query(
-      'SELECT id, target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE',
-      [DEMO_REQ_ID]
-    );
-    const reqRow = reqLock.rows[0];
-
-    const offerRes = await client.query(
-      `SELECT o.id, o.status, o.quantity_kg::float8 AS quantity_kg, o.price_per_kg_idr, f.name AS farmer_name
+    const offerLookup = await client.query<{
+      id: string;
+      requirement_id: string;
+      commodity_code: string;
+      status: string;
+      quantity_kg: number;
+      price_per_kg_idr: string;
+      farmer_name: string;
+    }>(
+      `SELECT o.id, o.requirement_id, pr.commodity_code, o.status,
+              o.quantity_kg::float8 AS quantity_kg, o.price_per_kg_idr, f.name AS farmer_name
        FROM offers o
        JOIN farmers f ON f.id = o.farmer_id
-       WHERE o.id = $1 AND o.requirement_id = $2
+       JOIN purchase_requirements pr ON pr.id = o.requirement_id
+       WHERE o.id = $1 AND o.organization_id = $2
        FOR UPDATE OF o`,
-      [offerId, DEMO_REQ_ID]
+      [offerId, DEMO_ORG_ID]
     );
-    if (offerRes.rowCount === 0) {
+    if (offerLookup.rowCount === 0) {
       throw new NotFoundError('Penawaran tidak ditemukan.');
     }
 
-    const offer = offerRes.rows[0];
+    const offer = offerLookup.rows[0]!;
+    commodityCode = offer.commodity_code;
+    const reqId = offer.requirement_id;
+
     if (offer.status === 'ACCEPTED_CONDITIONAL' || offer.status === 'REJECTED') {
       throw new DomainConflictError('Penawaran ini sudah diputuskan sebelumnya.');
     }
 
+    const reqLock = await client.query(
+      'SELECT id, target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE',
+      [reqId]
+    );
+    const reqRow = reqLock.rows[0];
+
     const polRes = await client.query(
       'SELECT version FROM purchase_policies WHERE requirement_id = $1 AND is_active = TRUE ORDER BY version DESC LIMIT 1',
-      [DEMO_REQ_ID]
+      [reqId]
     );
     const policyVersion = Number(polRes.rows[0]?.version ?? 1);
     const qtyKg = Number(offer.quantity_kg);
@@ -505,7 +821,7 @@ export async function decideOffer(
            COALESCE(SUM(CASE WHEN status IN ('ALLOCATED', 'HELD') AND offer_id <> $2 THEN amount_idr ELSE 0 END), 0)::bigint AS committed_idr
          FROM capacity_reservations
          WHERE requirement_id = $1`,
-        [DEMO_REQ_ID, offerId]
+        [reqId, offerId]
       );
       const committedKg = Number(capRes.rows[0].committed_kg);
       const committedIdr = Number(capRes.rows[0].committed_idr);
@@ -528,7 +844,7 @@ export async function decideOffer(
         `INSERT INTO capacity_reservations (offer_id, requirement_id, quantity_kg, amount_idr, expires_at, status)
          VALUES ($1, $2, $3, $4, NOW() + INTERVAL '7 days', 'ALLOCATED')
          ON CONFLICT (offer_id) DO UPDATE SET status = 'ALLOCATED', released_at = NULL`,
-        [offerId, DEMO_REQ_ID, qtyKg, amountIdr]
+        [offerId, reqId, qtyKg, amountIdr]
       );
 
       const finalNote = note || 'Disetujui bersyarat menunggu timbang dan cek mutu.';
@@ -580,10 +896,11 @@ export async function decideOffer(
     client.release();
   }
 
-  return getDashboardSummary();
+  return getDashboardSummary(commodityCode);
 }
 
 export async function activateNewPolicy(input: {
+  commodityCode?: string;
   estimatedSellingPriceIdr: number;
   handlingCostIdr: number;
   transportCostIdr: number;
@@ -597,6 +914,8 @@ export async function activateNewPolicy(input: {
   reservationTtlMinutes: number;
 }): Promise<DashboardSummary> {
   await ensureDemoSeeded();
+  const code = resolveCommodityCode(input.commodityCode);
+  const seed = getSeedConfig(code);
   const client = await pool.connect();
 
   try {
@@ -604,13 +923,13 @@ export async function activateNewPolicy(input: {
 
     const latestRes = await client.query(
       'SELECT COALESCE(MAX(version), 0)::int AS max_ver FROM purchase_policies WHERE requirement_id = $1',
-      [DEMO_REQ_ID]
+      [seed.reqId]
     );
     const nextVersion = Number(latestRes.rows[0].max_ver) + 1;
 
     await client.query(
       'UPDATE purchase_policies SET is_active = FALSE WHERE requirement_id = $1 AND is_active = TRUE',
-      [DEMO_REQ_ID]
+      [seed.reqId]
     );
 
     const suggested = calculateSuggestedMaxPrice({
@@ -630,7 +949,7 @@ export async function activateNewPolicy(input: {
        VALUES
         ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE, $15, NOW())`,
       [
-        DEMO_REQ_ID,
+        seed.reqId,
         nextVersion,
         input.initialPriceIdr,
         input.maxPriceIdr,
@@ -653,10 +972,10 @@ export async function activateNewPolicy(input: {
        VALUES ($1, 'OPERATOR', 'Operator (DEMO)', 'POLICY_ACTIVATED', 'purchase_requirement', $2, $3, $4::jsonb)`,
       [
         DEMO_ORG_ID,
-        DEMO_REQ_ID,
+        seed.reqId,
         nextVersion,
         JSON.stringify({
-          detail: `Mengaktifkan kebijakan versi ${nextVersion}: harga awal Rp ${input.initialPriceIdr.toLocaleString('id-ID')}/kg, batas maksimum Rp ${input.maxPriceIdr.toLocaleString('id-ID')}/kg (usulan rumus Rp ${suggested.suggestedMaxPriceIdr.toLocaleString('id-ID')}/kg).`,
+          detail: `Mengaktifkan kebijakan ${code} versi ${nextVersion}: harga awal Rp ${input.initialPriceIdr.toLocaleString('id-ID')}/kg, batas maksimum Rp ${input.maxPriceIdr.toLocaleString('id-ID')}/kg.`,
         }),
       ]
     );
@@ -669,7 +988,7 @@ export async function activateNewPolicy(input: {
     client.release();
   }
 
-  return getDashboardSummary();
+  return getDashboardSummary(code);
 }
 
 export async function upsertCallSession(callSid: string, stateValue = 'ACTIVE'): Promise<string> {
@@ -685,20 +1004,22 @@ export async function upsertCallSession(callSid: string, stateValue = 'ACTIVE'):
 }
 
 export async function endCallSession(callSid: string, stateValue = 'COMPLETED'): Promise<void> {
-  await pool.query(
-    `UPDATE call_sessions SET state = $2, ended_at = NOW() WHERE call_sid = $1`,
-    [callSid, stateValue]
-  );
+  await pool.query(`UPDATE call_sessions SET state = $2, ended_at = NOW() WHERE call_sid = $1`, [
+    callSid,
+    stateValue,
+  ]);
 }
 
-export async function getMarketReferenceForAgent(marketLevel = 'WHOLESALE') {
-  const summary = await getDashboardSummary();
+export async function getMarketReferenceForAgent(commodity?: string) {
+  const code = resolveCommodityCode(commodity);
+  const summary = await getDashboardSummary(code);
   return {
+    commodityCode: code,
     commodity: summary.requirement.commodityName,
     source: summary.marketReference.source,
     observedDate: summary.marketReference.observedDate,
     region: summary.marketReference.region,
-    marketLevel,
+    marketLevel: summary.marketReference.marketLevel,
     priceIdrPerKg: summary.marketReference.priceIdr,
     validationStatus: summary.marketReference.validationStatus,
     isStale: summary.marketReference.isStale,
@@ -706,27 +1027,36 @@ export async function getMarketReferenceForAgent(marketLevel = 'WHOLESALE') {
   };
 }
 
-export async function getPurchaseRequirementsForAgent() {
-  const summary = await getDashboardSummary();
+export async function getPurchaseRequirementsForAgent(commodity?: string) {
+  const code = resolveCommodityCode(commodity);
+  const summary = await getDashboardSummary(code);
   return {
-    requirementId: summary.requirement.id,
-    commodityName: summary.requirement.commodityName,
-    periodLabel: summary.requirement.periodLabel,
-    status: summary.requirement.status,
-    remainingCapacityKg: summary.requirement.remainingKg,
-    qualityCriteria: summary.activePolicy.qualityCriteria,
-    policyVersion: summary.activePolicy.version,
+    selectedCommodity: {
+      code,
+      name: summary.requirement.commodityName,
+      remainingCapacityKg: summary.requirement.remainingKg,
+      qualityCriteria: summary.activePolicy.qualityCriteria,
+      policyVersion: summary.activePolicy.version,
+    },
+    allActiveCommodities: summary.commodities.map((c) => ({
+      code: c.code,
+      name: c.name,
+      remainingKg: c.remainingKg,
+    })),
   };
 }
 
 export async function checkDeliveryTermsForAgent(input: {
+  commodityCode?: string;
   location: string;
   readyDate: string;
   transportMode: 'SELF_DELIVERY' | 'PICKUP';
 }) {
-  const summary = await getDashboardSummary();
+  const code = resolveCommodityCode(input.commodityCode);
+  const summary = await getDashboardSummary(code);
   return {
     available: true,
+    commodityCode: code,
     transportMode: input.transportMode,
     location: input.location,
     readyDate: input.readyDate,
@@ -740,6 +1070,7 @@ export async function checkDeliveryTermsForAgent(input: {
 }
 
 export async function calculateOfferForAgent(input: {
+  commodityCode?: string;
   draftId?: string;
   quantityKg: number;
   transportMode: 'SELF_DELIVERY' | 'PICKUP';
@@ -747,7 +1078,9 @@ export async function calculateOfferForAgent(input: {
   negotiationRound?: number;
 }) {
   await ensureDemoSeeded();
-  const summary = await getDashboardSummary();
+  const code = resolveCommodityCode(input.commodityCode);
+  const seed = getSeedConfig(code);
+  const summary = await getDashboardSummary(code);
 
   const polRes = await pool.query<{ id: string; quote_ttl_minutes: number }>(
     `SELECT id, quote_ttl_minutes
@@ -755,7 +1088,7 @@ export async function calculateOfferForAgent(input: {
      WHERE requirement_id = $1 AND is_active = TRUE
      ORDER BY version DESC
      LIMIT 1`,
-    [DEMO_REQ_ID]
+    [seed.reqId]
   );
   const polRow = polRes.rows[0]!;
 
@@ -780,7 +1113,7 @@ export async function calculateOfferForAgent(input: {
       ? input.draftId
       : crypto.randomUUID();
   const expiresAt = new Date(Date.now() + polRow.quote_ttl_minutes * 60 * 1000);
-  const termsSummary = `Mutu: ${summary.activePolicy.qualityCriteria}. Pengiriman: ${input.transportMode}.`;
+  const termsSummary = `Komoditas: ${summary.requirement.commodityName}. Mutu: ${summary.activePolicy.qualityCriteria}. Pengiriman: ${input.transportMode}.`;
 
   const quoteRes = await pool.query<{ id: string }>(
     `INSERT INTO quotes
@@ -800,6 +1133,8 @@ export async function calculateOfferForAgent(input: {
   );
 
   return {
+    commodityCode: code,
+    commodityName: summary.requirement.commodityName,
     quoteId: quoteRes.rows[0]!.id,
     draftId,
     expiresAtUtc: expiresAt.toISOString(),
@@ -825,9 +1160,7 @@ async function resolveOrCreateFarmer(
 
   const trimmed = contact.trim();
   const masked =
-    trimmed.length > 6
-      ? `${trimmed.slice(0, 4)}****${trimmed.slice(-3)}`
-      : 'kontak-tersamarkan';
+    trimmed.length > 6 ? `${trimmed.slice(0, 4)}****${trimmed.slice(-3)}` : 'kontak-tersamarkan';
 
   const inserted = await client.query<{ id: string }>(
     `INSERT INTO farmers (organization_id, name, contact_masked, contact_hash, location, verification_status)
@@ -839,6 +1172,7 @@ async function resolveOrCreateFarmer(
 }
 
 export async function saveOfferDraftForAgent(input: {
+  commodityCode?: string;
   farmerName: string;
   contact: string;
   location: string;
@@ -851,6 +1185,7 @@ export async function saveOfferDraftForAgent(input: {
   summary: string;
 }) {
   await ensureDemoSeeded();
+  const seed = getSeedConfig(resolveCommodityCode(input.commodityCode));
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -877,7 +1212,7 @@ export async function saveOfferDraftForAgent(input: {
       [
         DEMO_ORG_ID,
         farmerId,
-        DEMO_REQ_ID,
+        seed.reqId,
         validQuoteId,
         validSessionId,
         input.quantityKg,
@@ -903,6 +1238,7 @@ export async function saveOfferDraftForAgent(input: {
 }
 
 export async function requestApprovalForAgent(input: {
+  commodityCode?: string;
   farmerName: string;
   contact: string;
   location: string;
@@ -915,6 +1251,8 @@ export async function requestApprovalForAgent(input: {
   idempotencyKey: string;
 }) {
   await ensureDemoSeeded();
+  const code = resolveCommodityCode(input.commodityCode);
+  const seed = getSeedConfig(code);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -952,13 +1290,13 @@ export async function requestApprovalForAgent(input: {
       [
         DEMO_ORG_ID,
         farmerId,
-        DEMO_REQ_ID,
+        seed.reqId,
         validSessionId,
         input.quantityKg,
         Math.round(input.requestedPricePerKgIdr),
         input.transportMode,
         input.readyDate,
-        `Permintaan pengecualian harga dari ${input.farmerName}: ${input.quantityKg} kg Rp ${Math.round(input.requestedPricePerKgIdr).toLocaleString('id-ID')}/kg.`,
+        `Permintaan pengecualian harga (${code}) dari ${input.farmerName}: ${input.quantityKg} kg Rp ${Math.round(input.requestedPricePerKgIdr).toLocaleString('id-ID')}/kg.`,
         input.reason,
         input.idempotencyKey,
       ]
@@ -966,7 +1304,7 @@ export async function requestApprovalForAgent(input: {
 
     const polRes = await client.query<{ version: number }>(
       `SELECT version FROM purchase_policies WHERE requirement_id = $1 AND is_active = TRUE ORDER BY version DESC LIMIT 1`,
-      [DEMO_REQ_ID]
+      [seed.reqId]
     );
     const policyVersion = Number(polRes.rows[0]?.version ?? 1);
 
@@ -978,7 +1316,7 @@ export async function requestApprovalForAgent(input: {
         offerRes.rows[0]!.id,
         policyVersion,
         JSON.stringify({
-          detail: `Pengecualian harga dicatat untuk ${input.farmerName}: ${input.quantityKg} kg Rp ${Math.round(input.requestedPricePerKgIdr).toLocaleString('id-ID')}/kg (${input.reason}).`,
+          detail: `Pengecualian harga (${code}) dicatat untuk ${input.farmerName}: ${input.quantityKg} kg Rp ${Math.round(input.requestedPricePerKgIdr).toLocaleString('id-ID')}/kg (${input.reason}).`,
         }),
       ]
     );
@@ -998,6 +1336,7 @@ export async function requestApprovalForAgent(input: {
 }
 
 export async function confirmOfferForAgent(input: {
+  commodityCode?: string;
   farmerName: string;
   contact: string;
   location: string;
@@ -1011,12 +1350,13 @@ export async function confirmOfferForAgent(input: {
   idempotencyKey: string;
 }) {
   await ensureDemoSeeded();
+  const code = resolveCommodityCode(input.commodityCode);
+  const seed = getSeedConfig(code);
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
 
-    // Idempotency check (FR-09)
     const dupRes = await client.query<{ id: string; status: string }>(
       `SELECT id, status FROM offers WHERE idempotency_key = $1 LIMIT 1`,
       [input.idempotencyKey]
@@ -1038,10 +1378,9 @@ export async function confirmOfferForAgent(input: {
       };
     }
 
-    // Lock purchase requirement row to prevent concurrent overbooking
     const reqLock = await client.query<{ target_kg: string; budget_idr: string }>(
       `SELECT target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE`,
-      [DEMO_REQ_ID]
+      [seed.reqId]
     );
     const reqRow = reqLock.rows[0]!;
 
@@ -1054,7 +1393,7 @@ export async function confirmOfferForAgent(input: {
        FROM purchase_policies
        WHERE requirement_id = $1 AND is_active = TRUE
        ORDER BY version DESC LIMIT 1`,
-      [DEMO_REQ_ID]
+      [seed.reqId]
     );
     const pol = polRes.rows[0]!;
 
@@ -1072,7 +1411,7 @@ export async function confirmOfferForAgent(input: {
          COALESCE(SUM(CASE WHEN status IN ('ALLOCATED', 'HELD') THEN amount_idr ELSE 0 END), 0)::bigint AS committed_idr
        FROM capacity_reservations
        WHERE requirement_id = $1`,
-      [DEMO_REQ_ID]
+      [seed.reqId]
     );
     const committedKg = Number(capRes.rows[0]!.committed_kg);
     const committedIdr = Number(capRes.rows[0]!.committed_idr);
@@ -1106,7 +1445,7 @@ export async function confirmOfferForAgent(input: {
         ? input.callSessionId
         : null;
 
-    const summaryText = `Penawaran terkonfirmasi dari ${input.farmerName}: ${input.quantityKg} kg Rp ${Math.round(input.pricePerKgIdr).toLocaleString('id-ID')}/kg (${input.transportMode}). Konfirmasi: "${input.confirmationTranscript}".`;
+    const summaryText = `Penawaran terkonfirmasi (${code}) dari ${input.farmerName}: ${input.quantityKg} kg Rp ${Math.round(input.pricePerKgIdr).toLocaleString('id-ID')}/kg (${input.transportMode}). Konfirmasi: "${input.confirmationTranscript}".`;
 
     const offerRes = await client.query<{ id: string }>(
       `INSERT INTO offers
@@ -1117,7 +1456,7 @@ export async function confirmOfferForAgent(input: {
       [
         DEMO_ORG_ID,
         farmerId,
-        DEMO_REQ_ID,
+        seed.reqId,
         validQuoteId,
         validSessionId,
         input.quantityKg,
@@ -1134,7 +1473,7 @@ export async function confirmOfferForAgent(input: {
     await client.query(
       `INSERT INTO capacity_reservations (offer_id, requirement_id, quantity_kg, amount_idr, expires_at, status)
        VALUES ($1, $2, $3, $4, $5, 'HELD')`,
-      [offerId, DEMO_REQ_ID, input.quantityKg, amountIdr, expiresAt.toISOString()]
+      [offerId, seed.reqId, input.quantityKg, amountIdr, expiresAt.toISOString()]
     );
 
     await client.query(
@@ -1145,7 +1484,7 @@ export async function confirmOfferForAgent(input: {
         offerId,
         Number(pol.version),
         JSON.stringify({
-          detail: `Petani ${input.farmerName} mengonfirmasi ${input.quantityKg} kg Rp ${Math.round(input.pricePerKgIdr).toLocaleString('id-ID')}/kg. Menunggu persetujuan operator.`,
+          detail: `Petani ${input.farmerName} mengonfirmasi ${input.quantityKg} kg ${code} Rp ${Math.round(input.pricePerKgIdr).toLocaleString('id-ID')}/kg. Menunggu persetujuan operator.`,
         }),
       ]
     );
@@ -1155,6 +1494,7 @@ export async function confirmOfferForAgent(input: {
       confirmed: true,
       deduplicated: false,
       offerId,
+      commodityCode: code,
       status: 'PENDING_APPROVAL',
       reservationExpiryUtc: expiresAt.toISOString(),
     };
@@ -1167,6 +1507,7 @@ export async function confirmOfferForAgent(input: {
 }
 
 async function saveValidatedObservation(
+  commodityCode: string,
   source: string,
   sourceUrl: string,
   observedDate: string,
@@ -1182,7 +1523,7 @@ async function saveValidatedObservation(
      WHERE commodity_code = $1 AND region_code = 'ID-DEMO-01' AND validation_status IN ('VALID', 'DEMO')
      ORDER BY CASE WHEN validation_status = 'VALID' THEN 0 ELSE 1 END, observed_date DESC, fetched_at DESC
      LIMIT 1`,
-    [COMMODITY_CODE]
+    [commodityCode]
   );
   const prevPrice = prevRes.rows[0] ? Number(prevRes.rows[0].price_idr) : undefined;
 
@@ -1191,7 +1532,7 @@ async function saveValidatedObservation(
       source,
       sourceUrl,
       observedDate,
-      commodityCode: COMMODITY_CODE,
+      commodityCode,
       sourceCommodityName,
       regionCode: 'ID-DEMO-01',
       marketLevel,
@@ -1227,19 +1568,21 @@ async function saveValidatedObservation(
     ]
   );
 
-  await pool.query(
-    `INSERT INTO audit_events (organization_id, actor_type, actor_id, event_type, entity_type, entity_id, payload)
-     VALUES ($1, $2, $3, 'MARKET_OBSERVATION_IMPORTED', 'import_run', $4, $5::jsonb)`,
-    [
-      DEMO_ORG_ID,
-      actorType,
-      actorId,
-      importRunId,
-      JSON.stringify({
-        detail: `Observasi ${validated.sourceCommodityName} Rp ${validated.priceIdr.toLocaleString('id-ID')}/kg (${validated.observedDate}, ${validated.marketLevel}) dari ${validated.source} berstatus ${validated.validationStatus}.${validated.validationReason ? ' ' + validated.validationReason : ''}`,
-      }),
-    ]
-  );
+  if (actorType === 'OPERATOR') {
+    await pool.query(
+      `INSERT INTO audit_events (organization_id, actor_type, actor_id, event_type, entity_type, entity_id, payload)
+       VALUES ($1, $2, $3, 'MARKET_OBSERVATION_IMPORTED', 'import_run', $4, $5::jsonb)`,
+      [
+        DEMO_ORG_ID,
+        actorType,
+        actorId,
+        importRunId,
+        JSON.stringify({
+          detail: `Observasi ${validated.sourceCommodityName} Rp ${validated.priceIdr.toLocaleString('id-ID')}/kg (${validated.observedDate}, ${validated.marketLevel}) dari ${validated.source} berstatus ${validated.validationStatus}.`,
+        }),
+      ]
+    );
+  }
 
   return validated;
 }
@@ -1257,35 +1600,60 @@ export async function runMarketScrapeSync(input: {
   const runId = runRes.rows[0]!.id;
 
   try {
-    const parsed = await scrapePublicPriceUrl({
+    const parsedList = await scrapeAllPublicPrices({
       url: input.url,
       sourceName: input.sourceName,
       regionCode: 'ID-DEMO-01',
       marketLevel: input.marketLevel,
     });
 
-    const validated = await saveValidatedObservation(
-      parsed.source,
-      parsed.sourceUrl,
-      parsed.observedDate,
-      parsed.sourceCommodityName,
-      parsed.marketLevel,
-      parsed.priceIdr,
-      runId,
-      'SYSTEM',
-      'Web Scraper Importer'
+    const validatedList = [];
+    for (const parsed of parsedList) {
+      const validated = await saveValidatedObservation(
+        parsed.commodityCode,
+        parsed.source,
+        parsed.sourceUrl,
+        parsed.observedDate,
+        parsed.sourceCommodityName,
+        parsed.marketLevel,
+        parsed.priceIdr,
+        runId,
+        'SYSTEM',
+        'Web Scraper Importer'
+      );
+      validatedList.push(validated);
+    }
+
+    const validCount = validatedList.filter((v) => v.validationStatus === 'VALID').length;
+    const runStatus = validCount === validatedList.length ? 'SUCCESS' : 'PARTIAL';
+    const notes = validatedList
+      .filter((v) => v.validationReason)
+      .map((v) => `${v.commodityCode}: ${v.validationReason}`)
+      .join(' | ');
+
+    await pool.query(
+      `UPDATE import_runs SET status = $2, row_count = $3, error_summary = $4, finished_at = NOW() WHERE id = $1`,
+      [runId, runStatus, validatedList.length, notes || null]
     );
 
-    const runStatus = validated.validationStatus === 'VALID' ? 'SUCCESS' : 'PARTIAL';
     await pool.query(
-      `UPDATE import_runs SET status = $2, row_count = 1, error_summary = $3, finished_at = NOW() WHERE id = $1`,
-      [runId, runStatus, validated.validationReason ?? null]
+      `INSERT INTO audit_events (organization_id, actor_type, actor_id, event_type, entity_type, entity_id, payload)
+       VALUES ($1, 'SYSTEM', 'Web Scraper Importer', 'MARKET_SCRAPE_COMPLETED', 'import_run', $2, $3::jsonb)`,
+      [
+        DEMO_ORG_ID,
+        runId,
+        JSON.stringify({
+          detail: `Web scraping ${input.sourceName} berhasil memuat ${validatedList.length} komoditas sayuran (${validCount} VALID).`,
+        }),
+      ]
     );
 
     return {
       ok: true,
       importRunId: runId,
-      validated,
+      rowCount: validatedList.length,
+      validated: validatedList[0],
+      validatedList,
       summary: await getDashboardSummary(),
     };
   } catch (err) {
@@ -1304,6 +1672,7 @@ export async function runMarketScrapeSync(input: {
 }
 
 export async function importManualMarketObservation(input: {
+  commodityCode?: string;
   sourceName: string;
   sourceUrl: string;
   observedDate: string;
@@ -1311,17 +1680,20 @@ export async function importManualMarketObservation(input: {
   priceIdr: number;
 }) {
   await ensureDemoSeeded();
+  const code = resolveCommodityCode(input.commodityCode);
+  const def = SUPPORTED_COMMODITIES.find((c) => c.code === code)!;
   const runRes = await pool.query<{ id: string }>(
     `INSERT INTO import_runs (source, status, row_count) VALUES ($1, 'RUNNING', 0) RETURNING id`,
-    [`Manual: ${input.sourceName}`]
+    [`Manual (${def.standardName}): ${input.sourceName}`]
   );
   const runId = runRes.rows[0]!.id;
 
   const validated = await saveValidatedObservation(
+    code,
     input.sourceName,
     input.sourceUrl,
     input.observedDate,
-    'Cabai Merah Keriting',
+    def.standardName,
     input.marketLevel,
     input.priceIdr,
     runId,
@@ -1338,6 +1710,6 @@ export async function importManualMarketObservation(input: {
   return {
     importRunId: runId,
     validated,
-    summary: await getDashboardSummary(),
+    summary: await getDashboardSummary(code),
   };
 }

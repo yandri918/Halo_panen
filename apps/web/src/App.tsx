@@ -12,6 +12,8 @@ type OfferFilter =
 
 interface OfferItem {
   id: string;
+  commodityCode?: string;
+  commodityName?: string;
   farmerName: string;
   location: string;
   quantityKg: number;
@@ -35,15 +37,36 @@ interface AuditEvent {
   detail: string;
 }
 
+interface CommoditySummaryItem {
+  code: string;
+  name: string;
+  requirementId: string;
+  targetKg: number;
+  approvedKg: number;
+  heldKg: number;
+  remainingKg: number;
+  initialPriceIdr: number;
+  selfDeliveryBonusIdr: number;
+  qualityCriteria: string;
+  marketPriceIdr: number;
+  observedDate: string;
+  marketLevel: string;
+  source: string;
+  validationStatus: string;
+}
+
 interface DashboardSummary {
   isDemoData: boolean;
+  selectedCommodityCode?: string;
   organization: {
     name: string;
     regionCode: string;
     timezone: string;
   };
+  commodities?: CommoditySummaryItem[];
   requirement: {
     id: string;
+    commodityCode?: string;
     commodityName: string;
     periodLabel: string;
     targetKg: number;
@@ -146,6 +169,7 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [data, setData] = useState<DashboardSummary | null>(null);
+  const [selectedCommodity, setSelectedCommodity] = useState('CABAI_MERAH_KERITING');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
@@ -236,16 +260,21 @@ export function App() {
     });
   };
 
-  const loadSummary = async () => {
+  const loadSummary = async (commodityCode = selectedCommodity) => {
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch('/api/dashboard/summary');
+      const response = await fetch(
+        `/api/dashboard/summary?commodity=${encodeURIComponent(commodityCode)}`
+      );
       if (!response.ok) {
         throw new Error(`Server mengembalikan status ${response.status}.`);
       }
       const json = (await response.json()) as DashboardSummary;
       setData(json);
+      if (json.selectedCommodityCode) {
+        setSelectedCommodity(json.selectedCommodityCode);
+      }
       syncPolicyForm(json);
     } catch {
       setError(
@@ -305,7 +334,7 @@ export function App() {
       const response = await fetch('/api/policy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(policyForm),
+        body: JSON.stringify({ ...policyForm, commodityCode: selectedCommodity }),
       });
       const json = (await response.json()) as DashboardSummary & { error?: string };
       if (!response.ok) {
@@ -479,6 +508,7 @@ export function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          commodityCode: selectedCommodity,
           sourceName: manualSource.trim(),
           sourceUrl: manualUrl.trim(),
           observedDate: manualDate,
@@ -714,9 +744,44 @@ export function App() {
                         <strong>{data.requirement.status}</strong>
                       </p>
                     </div>
-                    <span className="status-tag status-accepted">
-                      Kebijakan aktif v{data.activePolicy.version}
-                    </span>
+                    <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                      {data.commodities && data.commodities.length > 0 && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <label htmlFor="commodity-switcher" className="figure-label" style={{ margin: 0 }}>
+                            Pilih sayuran:
+                          </label>
+                          <select
+                            id="commodity-switcher"
+                            value={selectedCommodity}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              setSelectedCommodity(next);
+                              void loadSummary(next);
+                            }}
+                            style={{
+                              minHeight: 44,
+                              padding: '8px 12px',
+                              borderRadius: 6,
+                              border: '1px solid var(--border-strong)',
+                              background: 'var(--bg-surface)',
+                              color: 'var(--ink-primary)',
+                              fontFamily: 'inherit',
+                              fontSize: '0.9rem',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {data.commodities.map((c) => (
+                              <option key={c.code} value={c.code}>
+                                {c.name} (Sisa {c.remainingKg} kg)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      <span className="status-tag status-accepted">
+                        Kebijakan aktif v{data.activePolicy.version}
+                      </span>
+                    </div>
                   </div>
 
                   <div
@@ -781,7 +846,7 @@ export function App() {
                               <div className="offer-top">
                                 <div>
                                   <p className="offer-farmer">
-                                    {offer.farmerName} ({offer.id})
+                                    {offer.farmerName} ({offer.commodityName ?? 'Sayuran'})
                                   </p>
                                   <p className="offer-meta">
                                     {offer.location} | Siap: {offer.readyDate} |{' '}
@@ -1036,6 +1101,55 @@ export function App() {
                     </div>
                   </dl>
                 </section>
+
+                {data.commodities && data.commodities.length > 0 && (
+                  <section className="panel" aria-label="Daftar harga acuan semua sayuran">
+                    <h2 className="panel-title">Daftar Harga Acuan Seluruh Sayuran</h2>
+                    <p className="panel-desc">
+                      Diperbarui otomatis dalam satu kali web scraping dari SISKAPERBAPO (tanpa API key).
+                    </p>
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Komoditas</th>
+                            <th>Harga Acuan / kg</th>
+                            <th>Sisa Kuota</th>
+                            <th>Tanggal</th>
+                            <th>Status Data</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {data.commodities.map((c) => (
+                            <tr key={c.code}>
+                              <td>
+                                <strong>{c.name}</strong>
+                              </td>
+                              <td className="num">
+                                <strong>{formatIdr(c.marketPriceIdr)}</strong>
+                              </td>
+                              <td className="num">
+                                {c.remainingKg} / {c.targetKg} kg
+                              </td>
+                              <td className="num">{c.observedDate}</td>
+                              <td>
+                                <span
+                                  className={
+                                    c.validationStatus === 'VALID'
+                                      ? 'status-tag status-accepted'
+                                      : 'status-tag status-pending'
+                                  }
+                                >
+                                  {c.validationStatus}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                )}
 
                 <div className="workspace-split">
                   <section className="panel" aria-label="Ambil harga lewat web scraping">

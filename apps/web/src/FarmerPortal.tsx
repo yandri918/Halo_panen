@@ -11,6 +11,17 @@ interface PublicFarmerInfo {
   status: string;
   qualityCriteria: string;
   selfDeliveryBonusIdr: number;
+  commodities?: Array<{
+    code: string;
+    name: string;
+    remainingKg: number;
+    selfDeliveryBonusIdr: number;
+    qualityCriteria: string;
+    marketPriceIdr: number;
+    observedDate: string;
+    source: string;
+    validationStatus: string;
+  }>;
   marketReference: {
     source: string;
     observedDate: string;
@@ -194,32 +205,58 @@ export function FarmerPortal() {
             <section className="ledger-band" aria-label="Kebutuhan pembelian aktif">
               <div className="ledger-head">
                 <div>
-                  <h2 className="ledger-commodity">{info.commodityName}</h2>
+                  <h2 className="ledger-commodity">Daftar Sayuran yang Sedang Dibeli</h2>
                   <p className="ledger-period">
                     Periode penerimaan: {info.periodLabel} | Status: <strong>{info.status}</strong>
                   </p>
                 </div>
                 <span className="status-tag status-accepted num">
-                  Sisa kebutuhan: {info.remainingKg} kg
+                  {info.commodities?.length ?? 1} komoditas aktif
                 </span>
               </div>
 
-              <dl className="kv-list">
-                <div className="kv-row">
-                  <dt>Kriteria mutu</dt>
-                  <dd>{info.qualityCriteria}</dd>
+              {info.commodities && info.commodities.length > 0 ? (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Sayuran</th>
+                        <th>Sisa Kuota</th>
+                        <th>Bonus Antar Sendiri</th>
+                        <th>Referensi Pasar / kg</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {info.commodities.map((c) => (
+                        <tr key={c.code}>
+                          <td>
+                            <strong>{c.name}</strong>
+                            <div className="offer-meta">{c.qualityCriteria}</div>
+                          </td>
+                          <td className="num">
+                            <strong>{c.remainingKg} kg</strong>
+                          </td>
+                          <td className="num">{formatIdr(c.selfDeliveryBonusIdr)}/kg</td>
+                          <td className="num">
+                            {formatIdr(c.marketPriceIdr)} ({c.observedDate})
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
-                <div className="kv-row">
-                  <dt>Tambahan antar sendiri</dt>
-                  <dd className="num">{formatIdr(info.selfDeliveryBonusIdr)}/kg</dd>
-                </div>
-                <div className="kv-row">
-                  <dt>Referensi harga pasar ({info.marketReference.observedDate})</dt>
-                  <dd className="num">
-                    {formatIdr(info.marketReference.priceIdr)}/{info.marketReference.unit} ({info.marketReference.validationStatus})
-                  </dd>
-                </div>
-              </dl>
+              ) : (
+                <dl className="kv-list">
+                  <div className="kv-row">
+                    <dt>Komoditas</dt>
+                    <dd>{info.commodityName}</dd>
+                  </div>
+                  <div className="kv-row">
+                    <dt>Kriteria mutu</dt>
+                    <dd>{info.qualityCriteria}</dd>
+                  </div>
+                </dl>
+              )}
             </section>
 
             <div className="workspace-split">

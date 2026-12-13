@@ -66,13 +66,14 @@ const TOOL_DECLARATIONS = [
   },
   {
     name: 'get_market_reference',
-    description: 'Ambil harga acuan pasar beserta tanggal observasi, sumber, dan status data.',
+    description: 'Ambil harga acuan pasar untuk komoditas sayuran tertentu beserta tanggal dan sumbernya.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        marketLevel: {
+        commodityCode: {
           type: 'STRING',
-          description: 'Tingkat pasar: PRODUCER, WHOLESALE, atau RETAIL',
+          description:
+            'Kode komoditas: CABAI_MERAH_KERITING, CABAI_RAWIT_MERAH, BAWANG_MERAH, TOMAT, KENTANG, WORTEL, KOL_KUBIS, atau BUNCIS',
         },
       },
     },
@@ -82,7 +83,13 @@ const TOOL_DECLARATIONS = [
     description: 'Cek kebutuhan pembelian aktif terbaru, sisa kapasitas (kg), dan kriteria mutu.',
     parameters: {
       type: 'OBJECT',
-      properties: {},
+      properties: {
+        commodityCode: {
+          type: 'STRING',
+          description:
+            'Opsional, kode komoditas: CABAI_MERAH_KERITING, CABAI_RAWIT_MERAH, BAWANG_MERAH, TOMAT, KENTANG, WORTEL, KOL_KUBIS, atau BUNCIS',
+        },
+      },
     },
   },
   {
@@ -91,6 +98,7 @@ const TOOL_DECLARATIONS = [
     parameters: {
       type: 'OBJECT',
       properties: {
+        commodityCode: { type: 'STRING' },
         location: { type: 'STRING', description: 'Lokasi petani/desa' },
         readyDate: { type: 'STRING', description: 'Tanggal siap panen (YYYY-MM-DD)' },
         transportMode: {
@@ -104,10 +112,15 @@ const TOOL_DECLARATIONS = [
   {
     name: 'calculate_offer',
     description:
-      'Hitung harga penawaran resmi dari mesin aturan backend. Wajib dipanggil sebelum menyebut harga ke petani.',
+      'Hitung harga penawaran resmi dari mesin aturan backend untuk komoditas yang ditawarkan. Wajib dipanggil sebelum menyebut harga ke petani.',
     parameters: {
       type: 'OBJECT',
       properties: {
+        commodityCode: {
+          type: 'STRING',
+          description:
+            'Kode komoditas: CABAI_MERAH_KERITING, CABAI_RAWIT_MERAH, BAWANG_MERAH, TOMAT, KENTANG, WORTEL, KOL_KUBIS, atau BUNCIS',
+        },
         quantityKg: { type: 'NUMBER', description: 'Berat bersih dalam kilogram' },
         transportMode: { type: 'STRING', description: 'SELF_DELIVERY atau PICKUP' },
         farmerRequestedPriceIdr: {
@@ -119,7 +132,7 @@ const TOOL_DECLARATIONS = [
           description: 'Putaran negosiasi (0 untuk tawaran awal, 1+ untuk konsesi bertahap)',
         },
       },
-      required: ['quantityKg', 'transportMode'],
+      required: ['commodityCode', 'quantityKg', 'transportMode'],
     },
   },
   {
@@ -128,6 +141,7 @@ const TOOL_DECLARATIONS = [
     parameters: {
       type: 'OBJECT',
       properties: {
+        commodityCode: { type: 'STRING' },
         farmerName: { type: 'STRING' },
         contact: { type: 'STRING', description: 'Nomor HP atau kontak petani' },
         location: { type: 'STRING' },
@@ -138,7 +152,7 @@ const TOOL_DECLARATIONS = [
         quoteId: { type: 'STRING' },
         summary: { type: 'STRING' },
       },
-      required: ['farmerName', 'quantityKg', 'pricePerKgIdr', 'transportMode', 'readyDate', 'summary'],
+      required: ['commodityCode', 'farmerName', 'quantityKg', 'pricePerKgIdr', 'transportMode', 'readyDate', 'summary'],
     },
   },
   {
@@ -148,6 +162,7 @@ const TOOL_DECLARATIONS = [
     parameters: {
       type: 'OBJECT',
       properties: {
+        commodityCode: { type: 'STRING' },
         farmerName: { type: 'STRING' },
         contact: { type: 'STRING' },
         location: { type: 'STRING' },
@@ -158,6 +173,7 @@ const TOOL_DECLARATIONS = [
         reason: { type: 'STRING' },
       },
       required: [
+        'commodityCode',
         'farmerName',
         'quantityKg',
         'requestedPricePerKgIdr',
@@ -174,6 +190,7 @@ const TOOL_DECLARATIONS = [
     parameters: {
       type: 'OBJECT',
       properties: {
+        commodityCode: { type: 'STRING' },
         farmerName: { type: 'STRING' },
         contact: { type: 'STRING' },
         location: { type: 'STRING' },
@@ -188,6 +205,7 @@ const TOOL_DECLARATIONS = [
         },
       },
       required: [
+        'commodityCode',
         'farmerName',
         'quantityKg',
         'pricePerKgIdr',
@@ -216,12 +234,13 @@ export function createAgentSession(sessionId: string, callSessionId?: string): A
 export async function preloadSessionContext(session: AgentSession): Promise<void> {
   if (session.contextSummary) return;
   const summary = await getDashboardSummary();
+  const listLines = summary.commodities.map(
+    (c) =>
+      `- ${c.name} (${c.code}): sisa kuota ${c.remainingKg} kg, tambahan antar sendiri Rp${c.selfDeliveryBonusIdr}/kg, acuan pasar Rp${c.marketPriceIdr}/kg (${c.observedDate}).`
+  );
   session.contextSummary = [
-    `Konteks aktif saat ini (tanggal hari ini ${new Date().toISOString().slice(0, 10)}):`,
-    `- Komoditas: ${summary.requirement.commodityName}, periode ${summary.requirement.periodLabel}, sisa kuota indikatif ${summary.requirement.remainingKg} kg.`,
-    `- Kriteria mutu: ${summary.activePolicy.qualityCriteria}.`,
-    `- Pengantaran sendiri mendapat tambahan Rp${summary.activePolicy.selfDeliveryBonusIdr}/kg; penjemputan tersedia sesuai jadwal operator.`,
-    `- Harga acuan pasar (${summary.marketReference.marketLevel}, ${summary.marketReference.observedDate}): Rp${summary.marketReference.priceIdr}/kg (${summary.marketReference.validationStatus}).`,
+    `Konteks komoditas sayuran aktif hari ini (${new Date().toISOString().slice(0, 10)}), jangan pernah menyamakan jenis cabai berbeda secara diam-diam:`,
+    ...listLines,
   ].join('\n');
 }
 
@@ -246,14 +265,17 @@ async function executeTool(
     }
     case 'get_market_reference': {
       return getMarketReferenceForAgent(
-        typeof args.marketLevel === 'string' ? args.marketLevel : 'WHOLESALE'
+        typeof args.commodityCode === 'string' ? args.commodityCode : undefined
       );
     }
     case 'get_purchase_requirements': {
-      return getPurchaseRequirementsForAgent();
+      return getPurchaseRequirementsForAgent(
+        typeof args.commodityCode === 'string' ? args.commodityCode : undefined
+      );
     }
     case 'check_delivery_terms': {
       return checkDeliveryTermsForAgent({
+        commodityCode: typeof args.commodityCode === 'string' ? args.commodityCode : undefined,
         location: String(args.location ?? 'Wilayah Contoh'),
         readyDate: normalizeReadyDate(args.readyDate),
         transportMode: normalizeTransport(args.transportMode),
@@ -261,6 +283,7 @@ async function executeTool(
     }
     case 'calculate_offer': {
       return calculateOfferForAgent({
+        commodityCode: typeof args.commodityCode === 'string' ? args.commodityCode : undefined,
         quantityKg: Number(args.quantityKg ?? 0),
         transportMode: normalizeTransport(args.transportMode),
         farmerRequestedPriceIdr:
@@ -273,6 +296,7 @@ async function executeTool(
     }
     case 'save_offer_draft': {
       return saveOfferDraftForAgent({
+        commodityCode: typeof args.commodityCode === 'string' ? args.commodityCode : undefined,
         farmerName: String(args.farmerName ?? 'Petani Penelepon'),
         contact: String(args.contact ?? session.sessionId),
         location: String(args.location ?? 'Wilayah Contoh'),
@@ -287,6 +311,7 @@ async function executeTool(
     }
     case 'request_approval': {
       return requestApprovalForAgent({
+        commodityCode: typeof args.commodityCode === 'string' ? args.commodityCode : undefined,
         farmerName: String(args.farmerName ?? 'Petani Penelepon'),
         contact: String(args.contact ?? session.sessionId),
         location: String(args.location ?? 'Wilayah Contoh'),
@@ -301,6 +326,7 @@ async function executeTool(
     }
     case 'confirm_offer': {
       return confirmOfferForAgent({
+        commodityCode: typeof args.commodityCode === 'string' ? args.commodityCode : undefined,
         farmerName: String(args.farmerName ?? 'Petani Penelepon'),
         contact: String(args.contact ?? session.sessionId),
         location: String(args.location ?? 'Wilayah Contoh'),

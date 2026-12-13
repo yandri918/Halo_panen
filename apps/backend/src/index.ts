@@ -85,7 +85,10 @@ app.get('/health', async () => {
   };
 });
 
-app.get('/api/dashboard/summary', async () => getDashboardSummary());
+app.get('/api/dashboard/summary', async (request) => {
+  const query = request.query as { commodity?: string };
+  return getDashboardSummary(query.commodity);
+});
 
 // Public farmer-safe endpoint: never exposes internal maxPriceIdr, margin, or other farmers' offers
 app.get('/api/public/info', async () => {
@@ -101,6 +104,17 @@ app.get('/api/public/info', async () => {
     status: summary.requirement.status,
     qualityCriteria: summary.activePolicy.qualityCriteria,
     selfDeliveryBonusIdr: summary.activePolicy.selfDeliveryBonusIdr,
+    commodities: summary.commodities.map((c) => ({
+      code: c.code,
+      name: c.name,
+      remainingKg: c.remainingKg,
+      selfDeliveryBonusIdr: c.selfDeliveryBonusIdr,
+      qualityCriteria: c.qualityCriteria,
+      marketPriceIdr: c.marketPriceIdr,
+      observedDate: c.observedDate,
+      source: c.source,
+      validationStatus: c.validationStatus,
+    })),
     marketReference: {
       source: summary.marketReference.source,
       observedDate: summary.marketReference.observedDate,
@@ -206,6 +220,7 @@ app.post('/api/offers/:id/decision', async (request, reply) => {
 
 const updatePolicySchema = z
   .object({
+    commodityCode: z.string().optional(),
     estimatedSellingPriceIdr: z.number().int().positive(),
     handlingCostIdr: z.number().int().min(0),
     transportCostIdr: z.number().int().min(0),
@@ -257,6 +272,7 @@ app.post('/api/market/sync', async (request, reply) => {
 });
 
 const manualImportSchema = z.object({
+  commodityCode: z.string().optional(),
   sourceName: z.string().trim().min(2).max(120),
   sourceUrl: z.string().url('URL sumber harus valid'),
   observedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Format tanggal harus YYYY-MM-DD'),
