@@ -84,6 +84,7 @@ interface DashboardSummary {
     sourceUrl: string;
     observedDate: string;
     fetchedAtUtc: string;
+    freshnessStatus?: 'FRESH' | 'STALE' | 'UNKNOWN_DATE';
     region: string;
     marketLevel: 'PRODUCER' | 'WHOLESALE' | 'RETAIL';
     priceIdr: number;
@@ -1135,20 +1136,24 @@ export function App() {
                       <dd>{data.marketReference.source}</dd>
                     </div>
                     <div className="kv-row">
-                      <dt>Tanggal observasi</dt>
+                      <dt>Tanggal publikasi sumber (observed_date)</dt>
                       <dd className="num">{data.marketReference.observedDate}</dd>
                     </div>
                     <div className="kv-row">
-                      <dt>Wilayah</dt>
-                      <dd>{data.marketReference.region}</dd>
+                      <dt>Waktu pengambilan sistem (fetched_at)</dt>
+                      <dd className="num">
+                        {new Date(data.marketReference.fetchedAtUtc).toLocaleString('id-ID')}
+                      </dd>
                     </div>
                     <div className="kv-row">
-                      <dt>Tingkat pasar</dt>
-                      <dd>{data.marketReference.marketLevel}</dd>
-                    </div>
-                    <div className="kv-row">
-                      <dt>Status kesegaran data</dt>
-                      <dd>{data.marketReference.isStale ? 'Stale (melebihi 48 jam)' : 'Aktif dalam batas waktu'}</dd>
+                      <dt>Status kebaruan (freshness_status)</dt>
+                      <dd>
+                        {data.marketReference.freshnessStatus === 'UNKNOWN_DATE'
+                          ? 'UNKNOWN_DATE (Tanggal sumber belum terverifikasi)'
+                          : data.marketReference.freshnessStatus === 'STALE'
+                            ? 'STALE (Melebihi 48 jam)'
+                            : 'FRESH (Aktif dalam batas waktu)'}
+                      </dd>
                     </div>
                     <div className="kv-row">
                       <dt>Catatan keterbatasan</dt>

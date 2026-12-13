@@ -1,5 +1,6 @@
 export type MarketLevel = 'PRODUCER' | 'WHOLESALE' | 'RETAIL';
 export type ValidationStatus = 'VALID' | 'NEEDS_REVIEW' | 'QUARANTINED' | 'DEMO';
+export type FreshnessStatus = 'FRESH' | 'STALE' | 'UNKNOWN_DATE';
 
 export interface CommodityDefinition {
   code: string;
@@ -80,7 +81,8 @@ export const SUPPORTED_COMMODITIES: CommodityDefinition[] = [
 export interface ParsedPriceObservation {
   source: string;
   sourceUrl: string;
-  observedDate: string; // YYYY-MM-DD
+  observedDate: string | null; // YYYY-MM-DD from source, or null if unknown
+  observedDateKnown: boolean;
   commodityCode: string;
   sourceCommodityName: string;
   regionCode: string;
@@ -92,6 +94,73 @@ export interface ParsedPriceObservation {
 export interface ValidatedObservation extends ParsedPriceObservation {
   validationStatus: ValidationStatus;
   validationReason?: string;
+}
+
+const ID_MONTHS: Record<string, string> = {
+  januari: '01',
+  februari: '02',
+  maret: '03',
+  april: '04',
+  mei: '05',
+  juni: '06',
+  juli: '07',
+  agustus: '08',
+  september: '09',
+  oktober: '10',
+  november: '11',
+  desember: '12',
+};
+
+/**
+ * Extracts the published observation date from public HTML (never invents today's date).
+ */
+export function extractPublishedDateFromHtml(html: string): string | null {
+  // 1. Explicit date input or SISKAPERBAPO tanggal variable
+  const inputMatch =
+    html.match(/id=["']tanggal["'][^>]*value=["'](20\d{2}-\d{2}-\d{2})["']/i) ??
+    html.match(/value=["'](20\d{2}-\d{2}-\d{2})["'][^>]*id=["']tanggal["']/i) ??
+    html.match(/var\s+tanggal\s*=\s*[^;]*['"](20\d{2}-\d{2}-\d{2})['"]/i);
+  if (inputMatch?.[1]) {
+    return inputMatch[1];
+  }
+
+  // 2. Indonesian human date near price header (e.g., "13 Desember 2026")
+  const plain = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ');
+  const idDateMatch = plain.match(
+    /\b(\d{1,2})\s+(Januari|Februari|Maret|April|Mei|Juni|Juli|Agustus|September|Oktober|November|Desember)\s+(20\d{2})\b/i
+  );
+  if (idDateMatch && idDateMatch[1] && idDateMatch[2] && idDateMatch[3]) {
+    const month = ID_MONTHS[idDateMatch[2].toLowerCase()];
+    if (month) {
+      const day = idDateMatch[1].padStart(2, '0');
+      return `${idDateMatch[3]}-${month}-${day}`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes explicit freshness status separating observed_date from fetched_at (PRD Section 11).
+ */
+export function computeFreshnessStatus(
+  observedDate: string | null,
+  staleHours = 48,
+  nowMs = Date.now()
+): FreshnessStatus {
+  if (!observedDate || observedDate === 'UNKNOWN' || !/^\d{4}-\d{2}-\d{2}$/.test(observedDate)) {
+    return 'UNKNOWN_DATE';
+  }
+  const observedEndOfDayMs = Date.parse(`${observedDate}T23:59:59Z`);
+  if (!Number.isFinite(observedEndOfDayMs)) {
+    return 'UNKNOWN_DATE';
+  }
+  const ageHours = (nowMs - observedEndOfDayMs) / (1000 * 60 * 60);
+  return ageHours > staleHours ? 'STALE' : 'FRESH';
 }
 
 /**
@@ -111,6 +180,7 @@ export function parseIdrPrice(raw: unknown): number | null {
 
 /**
  * Validates a scraped or manually imported observation per PRD Section 11.
+ * Missing source publication dates are never treated as today's valid price.
  */
 export function validateObservation(
   obs: ParsedPriceObservation,
@@ -133,6 +203,15 @@ export function validateObservation(
       ...obs,
       validationStatus: 'QUARANTINED',
       validationReason: `Harga berada di luar rentang wajar komoditas (Rp ${minPrice.toLocaleString('id-ID')} sampai Rp ${maxPrice.toLocaleString('id-ID')}/kg).`,
+    };
+  }
+
+  if (!obs.observedDateKnown || !obs.observedDate) {
+    return {
+      ...obs,
+      validationStatus: 'NEEDS_REVIEW',
+      validationReason:
+        'Tanggal publikasi harga tidak ditemukan pada sumber (UNKNOWN). Memerlukan validasi operator.',
     };
   }
 
@@ -163,9 +242,8 @@ export function extractAllCommoditiesFromPayload(input: {
   sourceUrl: string;
   regionCode: string;
   marketLevel: MarketLevel;
-  fallbackDate: string;
 }): ParsedPriceObservation[] {
-  const { payload, contentType, source, sourceUrl, regionCode, marketLevel, fallbackDate } = input;
+  const { payload, contentType, source, sourceUrl, regionCode, marketLevel } = input;
   const foundByCode = new Map<string, ParsedPriceObservation>();
 
   // 1. Try JSON extraction
@@ -195,14 +273,17 @@ export function extractAllCommoditiesFromPayload(input: {
           rec.today ?? rec.harga ?? rec.price ?? rec.price_idr ?? rec.rata_rata
         );
         if (price !== null) {
-          const observedDate =
+          const rawDate =
             typeof rec.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rec.date)
               ? rec.date
-              : fallbackDate;
+              : typeof rec.observed_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rec.observed_date)
+                ? rec.observed_date
+                : null;
           foundByCode.set(matched.code, {
             source,
             sourceUrl,
-            observedDate,
+            observedDate: rawDate,
+            observedDateKnown: rawDate !== null,
             commodityCode: matched.code,
             sourceCommodityName: name.trim(),
             regionCode,
@@ -220,7 +301,8 @@ export function extractAllCommoditiesFromPayload(input: {
     }
   }
 
-  // 2. Public HTML table extraction (strip scripts, styles, and <option> dropdown items)
+  // 2. Public HTML table extraction
+  const publishedDate = extractPublishedDateFromHtml(payload);
   const plainText = payload
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -240,7 +322,8 @@ export function extractAllCommoditiesFromPayload(input: {
           foundByCode.set(def.code, {
             source,
             sourceUrl,
-            observedDate: fallbackDate,
+            observedDate: publishedDate,
+            observedDateKnown: publishedDate !== null,
             commodityCode: def.code,
             sourceCommodityName: match[0],
             regionCode,
@@ -264,7 +347,6 @@ export function extractCommodityFromPayload(input: {
   sourceUrl: string;
   regionCode: string;
   marketLevel: MarketLevel;
-  fallbackDate: string;
 }): ParsedPriceObservation | null {
   const all = extractAllCommoditiesFromPayload(input);
   return all.find((x) => x.commodityCode === 'CABAI_MERAH_KERITING') ?? all[0] ?? null;
@@ -290,7 +372,6 @@ export async function scrapeAllPublicPrices(input: {
 
   const contentType = response.headers.get('content-type') ?? 'text/plain';
   const payload = await response.text();
-  const today = new Date().toISOString().slice(0, 10);
 
   const extracted = extractAllCommoditiesFromPayload({
     payload,
@@ -299,7 +380,6 @@ export async function scrapeAllPublicPrices(input: {
     sourceUrl: input.url,
     regionCode: input.regionCode,
     marketLevel: input.marketLevel,
-    fallbackDate: today,
   });
 
   if (extracted.length === 0) {

@@ -29,13 +29,42 @@ export interface AgentLatencyMetrics {
   totalMs: number;
 }
 
+export interface LatestQuoteState {
+  quoteId: string;
+  commodityCode: string;
+  quantityKg: number;
+  pricePerKgIdr: number;
+  transportMode: 'SELF_DELIVERY' | 'PICKUP';
+  policyVersion: number;
+  issuedTurn: number;
+}
+
 export interface AgentSession {
   sessionId: string;
   callSessionId?: string;
   contextSummary?: string;
+  lastUserUtterance: string;
+  latestQuote?: LatestQuoteState;
   history: GeminiContent[];
   turnCount: number;
   lastToolTrace: Array<{ tool: string; summary: string }>;
+}
+
+const NEGATIVE_OR_CHANGE_PATTERN =
+  /\b(tidak|nggak|enggak|gak|batal|jangan|tunggu|belum|ubah|ganti|revisi|tawar|kurang|terlalu\s+murah|no|cancel|wait|change)\b/i;
+
+const EXPLICIT_CONFIRM_PATTERN =
+  /\b(ya|iya|setuju|oke|ok|boleh|silakan|kirim|deal|sepakat|lanjut|yes|agree|confirm)\b/i;
+
+/**
+ * Verifies that the farmer's actual utterance contains explicit affirmative confirmation
+ * and no cancellation, hesitation, or revision terms (P0-1).
+ */
+export function isExplicitFarmerConfirmation(utterance: string): boolean {
+  const trimmed = utterance.trim();
+  if (!trimmed) return false;
+  if (NEGATIVE_OR_CHANGE_PATTERN.test(trimmed)) return false;
+  return EXPLICIT_CONFIRM_PATTERN.test(trimmed);
 }
 
 const SYSTEM_INSTRUCTION = `Kamu adalah asisten pembelian hasil pertanian otomatis untuk Pengepul Tani Sejahtera (Halo Panen).
@@ -221,6 +250,7 @@ export function createAgentSession(sessionId: string, callSessionId?: string): A
   return {
     sessionId,
     callSessionId,
+    lastUserUtterance: '',
     history: [],
     turnCount: 0,
     lastToolTrace: [],
@@ -282,7 +312,7 @@ async function executeTool(
       });
     }
     case 'calculate_offer': {
-      return calculateOfferForAgent({
+      const calcResult = await calculateOfferForAgent({
         commodityCode: typeof args.commodityCode === 'string' ? args.commodityCode : undefined,
         quantityKg: Number(args.quantityKg ?? 0),
         transportMode: normalizeTransport(args.transportMode),
@@ -293,6 +323,21 @@ async function executeTool(
         negotiationRound:
           args.negotiationRound !== undefined ? Number(args.negotiationRound) : 0,
       });
+      if (calcResult.decision.outcome === 'OFFER_ALLOWED') {
+        // Bind session to the latest valid quote; any new calculation invalidates older quotes
+        session.latestQuote = {
+          quoteId: calcResult.quoteId,
+          commodityCode: calcResult.commodityCode,
+          quantityKg: calcResult.decision.quantityKg,
+          pricePerKgIdr: calcResult.decision.offeredPricePerKgIdr,
+          transportMode: normalizeTransport(args.transportMode),
+          policyVersion: calcResult.decision.policyVersion,
+          issuedTurn: session.turnCount,
+        };
+      } else {
+        session.latestQuote = undefined;
+      }
+      return calcResult;
     }
     case 'save_offer_draft': {
       return saveOfferDraftForAgent({
@@ -325,19 +370,69 @@ async function executeTool(
       });
     }
     case 'confirm_offer': {
+      // P0-1: Never fabricate 'Setuju'. Require actual explicit farmer utterance on this turn.
+      const actualUtterance = session.lastUserUtterance.trim();
+      if (!isExplicitFarmerConfirmation(actualUtterance)) {
+        return {
+          confirmed: false,
+          reason:
+            'Persetujuan eksplisit dari petani belum diterima pada ucapan terakhir. Bacakan ringkasan lengkap dan tunggu jawaban setuju dari petani terlebih dahulu.',
+        };
+      }
+
+      const activeQuote = session.latestQuote;
+      const requestedQuoteId =
+        typeof args.quoteId === 'string' && /^[0-9a-f-]{36}$/i.test(args.quoteId)
+          ? args.quoteId
+          : activeQuote?.quoteId;
+
+      if (!activeQuote || !requestedQuoteId || requestedQuoteId !== activeQuote.quoteId) {
+        return {
+          confirmed: false,
+          reason:
+            'Belum ada penawaran (quote) aktif yang cocok dengan versi terbaru. Hitung ulang dengan calculate_offer lalu minta konfirmasi petani.',
+        };
+      }
+
+      if (activeQuote.issuedTurn >= session.turnCount) {
+        return {
+          confirmed: false,
+          reason:
+            'Penawaran baru saja dihitung pada giliran ini dan belum dibacakan ke petani. Sampaikan ringkasan penawaran terlebih dahulu lalu tunggu persetujuan petani.',
+        };
+      }
+
+      const reqQty = Number(args.quantityKg ?? activeQuote.quantityKg);
+      const reqPrice = Math.round(Number(args.pricePerKgIdr ?? activeQuote.pricePerKgIdr));
+      const reqTransport = normalizeTransport(args.transportMode ?? activeQuote.transportMode);
+
+      if (
+        Math.abs(reqQty - activeQuote.quantityKg) > 0.001 ||
+        reqPrice !== activeQuote.pricePerKgIdr ||
+        reqTransport !== activeQuote.transportMode
+      ) {
+        session.latestQuote = undefined;
+        return {
+          confirmed: false,
+          reason:
+            'Detail jumlah, harga, atau pengiriman berubah dari penawaran yang terakhir dibacakan. Hitung ulang penawaran baru dan minta konfirmasi ulang petani.',
+        };
+      }
+
+      // P1: Idempotency key tied to quoteId (offer version), not turnCount
       return confirmOfferForAgent({
-        commodityCode: typeof args.commodityCode === 'string' ? args.commodityCode : undefined,
+        commodityCode: activeQuote.commodityCode,
         farmerName: String(args.farmerName ?? 'Petani Penelepon'),
         contact: String(args.contact ?? session.sessionId),
         location: String(args.location ?? 'Wilayah Contoh'),
-        quantityKg: Number(args.quantityKg ?? 0),
-        pricePerKgIdr: Number(args.pricePerKgIdr ?? 0),
-        transportMode: normalizeTransport(args.transportMode),
+        quantityKg: activeQuote.quantityKg,
+        pricePerKgIdr: activeQuote.pricePerKgIdr,
+        transportMode: activeQuote.transportMode,
         readyDate: normalizeReadyDate(args.readyDate),
-        quoteId: typeof args.quoteId === 'string' ? args.quoteId : undefined,
+        quoteId: activeQuote.quoteId,
         callSessionId: session.callSessionId,
-        confirmationTranscript: String(args.confirmationTranscript ?? 'Setuju'),
-        idempotencyKey: `conf-${session.sessionId}-${session.turnCount}`,
+        confirmationTranscript: actualUtterance,
+        idempotencyKey: `conf-${activeQuote.quoteId}`,
       });
     }
     default:
@@ -373,6 +468,7 @@ export async function runAgentTurnStream(
   await preloadSessionContext(session);
 
   session.turnCount += 1;
+  session.lastUserUtterance = userUtterance;
   session.lastToolTrace = [];
   session.history.push({ role: 'user', parts: [{ text: userUtterance }] });
 

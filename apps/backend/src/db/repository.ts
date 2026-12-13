@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { calculateSuggestedMaxPrice, evaluateOffer } from '../domain/pricing-engine.js';
 import {
+  computeFreshnessStatus,
+  type FreshnessStatus,
   type MarketLevel,
   scrapeAllPublicPrices,
   SUPPORTED_COMMODITIES,
@@ -62,6 +64,7 @@ export interface DashboardSummary {
     sourceUrl: string;
     observedDate: string;
     fetchedAtUtc: string;
+    freshnessStatus: FreshnessStatus;
     region: string;
     marketLevel: 'PRODUCER' | 'WHOLESALE' | 'RETAIL';
     priceIdr: number;
@@ -497,6 +500,16 @@ export async function resetDemoData(): Promise<DashboardSummary> {
     );
     await client.query('DELETE FROM offers WHERE organization_id = $1', [DEMO_ORG_ID]);
     await client.query(
+      `DELETE FROM quotes
+       WHERE policy_id IN (
+         SELECT pp.id FROM purchase_policies pp
+         JOIN purchase_requirements pr ON pr.id = pp.requirement_id
+         WHERE pr.organization_id = $1
+       )`,
+      [DEMO_ORG_ID]
+    );
+    await client.query('DELETE FROM call_sessions WHERE organization_id = $1', [DEMO_ORG_ID]);
+    await client.query(
       `DELETE FROM purchase_policies
        WHERE requirement_id IN (SELECT id FROM purchase_requirements WHERE organization_id = $1)`,
       [DEMO_ORG_ID]
@@ -518,8 +531,49 @@ export async function resetDemoData(): Promise<DashboardSummary> {
   return getDashboardSummary();
 }
 
+export async function releaseExpiredReservations(existingClient?: PoolClient): Promise<number> {
+  const runner = existingClient ?? pool;
+  const expiredRes = await runner.query<{
+    offer_id: string;
+    requirement_id: string;
+    quantity_kg: number;
+  }>(
+    `UPDATE capacity_reservations
+     SET status = 'EXPIRED', released_at = NOW()
+     WHERE status = 'HELD' AND expires_at <= NOW()
+     RETURNING offer_id, requirement_id, quantity_kg::float8 AS quantity_kg`
+  );
+
+  if (expiredRes.rowCount === 0) {
+    return 0;
+  }
+
+  for (const row of expiredRes.rows) {
+    await runner.query(
+      `UPDATE offers
+       SET status = 'EXPIRED', updated_at = NOW()
+       WHERE id = $1 AND status = 'PENDING_APPROVAL'`,
+      [row.offer_id]
+    );
+    await runner.query(
+      `INSERT INTO audit_events (organization_id, actor_type, actor_id, event_type, entity_type, entity_id, payload)
+       VALUES ($1, 'SYSTEM', 'Reservation Expiry', 'RESERVATION_EXPIRED', 'offer', $2, $3::jsonb)`,
+      [
+        DEMO_ORG_ID,
+        row.offer_id,
+        JSON.stringify({
+          detail: `Reservasi ${row.quantity_kg} kg kedaluwarsa dan kapasitas telah dilepaskan otomatis.`,
+        }),
+      ]
+    );
+  }
+
+  return expiredRes.rowCount ?? 0;
+}
+
 export async function getDashboardSummary(rawCommodityCode?: string): Promise<DashboardSummary> {
   await ensureDemoSeeded();
+  await releaseExpiredReservations();
   const selectedCode = resolveCommodityCode(rawCommodityCode);
   const selectedSeed = getSeedConfig(selectedCode);
 
@@ -632,7 +686,8 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
 
   const mkt = latestMarketByCode.get(selectedCode)!;
   const staleHours = Number(process.env.PRICE_STALE_HOURS ?? 48);
-  const ageHours = (Date.now() - new Date(mkt.fetched_at).getTime()) / (1000 * 60 * 60);
+  const freshnessStatus: FreshnessStatus = computeFreshnessStatus(mkt.observed_date, staleHours);
+  const isStale = freshnessStatus === 'STALE' && mkt.validation_status !== 'DEMO';
 
   const offersRes = await pool.query(
     `SELECT o.id, pr.commodity_code, c.standard_name AS commodity_name,
@@ -691,8 +746,9 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
     marketReference: {
       source: mkt.source,
       sourceUrl: mkt.source_url,
-      observedDate: mkt.observed_date,
+      observedDate: mkt.observed_date ?? 'UNKNOWN',
       fetchedAtUtc: new Date(mkt.fetched_at).toISOString(),
+      freshnessStatus,
       region: mkt.source.toLowerCase().includes('siskaperbapo')
         ? 'Jawa Timur (Rata-rata Provinsi)'
         : 'Wilayah Contoh',
@@ -700,7 +756,7 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
       priceIdr: Number(mkt.price_idr),
       unit: mkt.unit,
       validationStatus: mkt.validation_status,
-      isStale: ageHours > staleHours && mkt.validation_status !== 'DEMO',
+      isStale,
       note: 'Referensi pasar tidak spesifik grade mutu internal. Harga resmi bukan jaminan transaksi.',
     },
     activePolicy: {
@@ -804,6 +860,7 @@ export async function decideOffer(
       [reqId]
     );
     const reqRow = reqLock.rows[0];
+    await releaseExpiredReservations(client);
 
     const polRes = await client.query(
       'SELECT version FROM purchase_policies WHERE requirement_id = $1 AND is_active = TRUE ORDER BY version DESC LIMIT 1',
@@ -1456,24 +1513,111 @@ export async function confirmOfferForAgent(input: {
       };
     }
 
-    const reqLock = await client.query<{ target_kg: string; budget_idr: string }>(
-      `SELECT target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE`,
+    // P0-1 & P0-2: Require non-empty farmer confirmation transcript and valid quoteId
+    if (!input.confirmationTranscript || !input.confirmationTranscript.trim()) {
+      await client.query('ROLLBACK');
+      return {
+        confirmed: false,
+        reason: 'Ucapan persetujuan eksplisit dari petani wajib ada sebelum menyimpan penawaran.',
+      };
+    }
+
+    if (!input.quoteId || !/^[0-9a-f-]{36}$/i.test(input.quoteId)) {
+      await client.query('ROLLBACK');
+      return {
+        confirmed: false,
+        reason: 'Referensi penawaran (quote_id) tidak valid. Hitung penawaran terlebih dahulu.',
+      };
+    }
+
+    const reqLock = await client.query<{
+      status: string;
+      target_kg: string;
+      budget_idr: string;
+    }>(
+      `SELECT status, target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE`,
       [seed.reqId]
     );
     const reqRow = reqLock.rows[0]!;
 
+    // P0-2: Block confirmation if buyer paused or closed purchasing mid-call
+    if (reqRow.status !== 'ACTIVE') {
+      await client.query('ROLLBACK');
+      return {
+        confirmed: false,
+        reason: `Kebutuhan pembelian untuk komoditas ini saat ini berstatus ${reqRow.status} dan tidak menerima penawaran baru.`,
+      };
+    }
+
+    // Release expired holds atomically inside the locked transaction (P1)
+    await releaseExpiredReservations(client);
+
     const polRes = await client.query<{
+      id: string;
       version: number;
       max_price_idr: string;
       reservation_ttl_minutes: number;
     }>(
-      `SELECT version, max_price_idr, reservation_ttl_minutes
+      `SELECT id, version, max_price_idr, reservation_ttl_minutes
        FROM purchase_policies
        WHERE requirement_id = $1 AND is_active = TRUE
        ORDER BY version DESC LIMIT 1`,
       [seed.reqId]
     );
     const pol = polRes.rows[0]!;
+
+    // P0-2: Validate quote exists, is unexpired, matches active policy version, and matches qty/price/transport
+    const quoteRes = await client.query<{
+      id: string;
+      policy_id: string;
+      policy_version: number;
+      price_per_kg_idr: string;
+      quantity_kg: string;
+      transport_mode: string;
+      expires_at: string;
+    }>(
+      `SELECT id, policy_id, policy_version, price_per_kg_idr, quantity_kg, transport_mode, expires_at
+       FROM quotes
+       WHERE id = $1`,
+      [input.quoteId]
+    );
+
+    if (quoteRes.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return {
+        confirmed: false,
+        reason: 'Penawaran (quote) tidak ditemukan. Hitung penawaran baru terlebih dahulu.',
+      };
+    }
+
+    const quote = quoteRes.rows[0]!;
+    if (new Date(quote.expires_at).getTime() <= Date.now()) {
+      await client.query('ROLLBACK');
+      return {
+        confirmed: false,
+        reason: 'Masa berlaku penawaran (quote) sudah habis. Hitung ulang dan minta konfirmasi ulang petani.',
+      };
+    }
+
+    if (quote.policy_id !== pol.id || Number(quote.policy_version) !== Number(pol.version)) {
+      await client.query('ROLLBACK');
+      return {
+        confirmed: false,
+        reason: 'Kebijakan harga pengepul telah diperbarui selama percakapan. Hitung penawaran baru dan minta konfirmasi ulang petani.',
+      };
+    }
+
+    if (
+      Math.abs(Number(quote.quantity_kg) - input.quantityKg) > 0.001 ||
+      Number(quote.price_per_kg_idr) !== Math.round(input.pricePerKgIdr) ||
+      quote.transport_mode !== input.transportMode
+    ) {
+      await client.query('ROLLBACK');
+      return {
+        confirmed: false,
+        reason: 'Detail jumlah, harga, atau pengiriman tidak cocok dengan penawaran (quote) yang dihitung.',
+      };
+    }
 
     if (Math.round(input.pricePerKgIdr) > Number(pol.max_price_idr)) {
       await client.query('ROLLBACK');
@@ -1588,7 +1732,8 @@ async function saveValidatedObservation(
   commodityCode: string,
   source: string,
   sourceUrl: string,
-  observedDate: string,
+  observedDate: string | null,
+  observedDateKnown: boolean,
   sourceCommodityName: string,
   marketLevel: MarketLevel,
   priceIdr: number,
@@ -1599,7 +1744,7 @@ async function saveValidatedObservation(
   const prevRes = await pool.query<{ price_idr: string }>(
     `SELECT price_idr FROM market_observations
      WHERE commodity_code = $1 AND region_code = 'ID-DEMO-01' AND validation_status IN ('VALID', 'DEMO')
-     ORDER BY CASE WHEN validation_status = 'VALID' THEN 0 ELSE 1 END, observed_date DESC, fetched_at DESC
+     ORDER BY CASE WHEN validation_status = 'VALID' THEN 0 ELSE 1 END, observed_date DESC NULLS LAST, fetched_at DESC
      LIMIT 1`,
     [commodityCode]
   );
@@ -1610,6 +1755,7 @@ async function saveValidatedObservation(
       source,
       sourceUrl,
       observedDate,
+      observedDateKnown,
       commodityCode,
       sourceCommodityName,
       regionCode: 'ID-DEMO-01',
@@ -1620,31 +1766,53 @@ async function saveValidatedObservation(
     prevPrice
   );
 
-  await pool.query(
-    `INSERT INTO market_observations
-      (source, source_url, observed_date, fetched_at, commodity_code, source_commodity_name,
-       region_code, market_level, unit, price_idr, validation_status, import_run_id)
-     VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7, $8, $9, $10, $11)
-     ON CONFLICT (source, observed_date, commodity_code, region_code, market_level, unit)
-     DO UPDATE SET
-       price_idr = EXCLUDED.price_idr,
-       validation_status = EXCLUDED.validation_status,
-       fetched_at = NOW(),
-       import_run_id = EXCLUDED.import_run_id`,
-    [
-      validated.source,
-      validated.sourceUrl,
-      validated.observedDate,
-      validated.commodityCode,
-      validated.sourceCommodityName,
-      validated.regionCode,
-      validated.marketLevel,
-      validated.unit,
-      validated.priceIdr,
-      validated.validationStatus,
-      importRunId,
-    ]
-  );
+  if (validated.observedDate) {
+    await pool.query(
+      `INSERT INTO market_observations
+        (source, source_url, observed_date, fetched_at, commodity_code, source_commodity_name,
+         region_code, market_level, unit, price_idr, validation_status, import_run_id)
+       VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7, $8, $9, $10, $11)
+       ON CONFLICT (source, observed_date, commodity_code, region_code, market_level, unit)
+       DO UPDATE SET
+         price_idr = EXCLUDED.price_idr,
+         validation_status = EXCLUDED.validation_status,
+         fetched_at = NOW(),
+         import_run_id = EXCLUDED.import_run_id`,
+      [
+        validated.source,
+        validated.sourceUrl,
+        validated.observedDate,
+        validated.commodityCode,
+        validated.sourceCommodityName,
+        validated.regionCode,
+        validated.marketLevel,
+        validated.unit,
+        validated.priceIdr,
+        validated.validationStatus,
+        importRunId,
+      ]
+    );
+  } else {
+    // Unknown date observations are stored with NULL observed_date and NEEDS_REVIEW (never overwriting valid dated observations)
+    await pool.query(
+      `INSERT INTO market_observations
+        (source, source_url, observed_date, fetched_at, commodity_code, source_commodity_name,
+         region_code, market_level, unit, price_idr, validation_status, import_run_id)
+       VALUES ($1, $2, NULL, NOW(), $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        validated.source,
+        validated.sourceUrl,
+        validated.commodityCode,
+        validated.sourceCommodityName,
+        validated.regionCode,
+        validated.marketLevel,
+        validated.unit,
+        validated.priceIdr,
+        validated.validationStatus,
+        importRunId,
+      ]
+    );
+  }
 
   if (actorType === 'OPERATOR') {
     await pool.query(
@@ -1692,6 +1860,7 @@ export async function runMarketScrapeSync(input: {
         parsed.source,
         parsed.sourceUrl,
         parsed.observedDate,
+        parsed.observedDateKnown,
         parsed.sourceCommodityName,
         parsed.marketLevel,
         parsed.priceIdr,
@@ -1771,6 +1940,7 @@ export async function importManualMarketObservation(input: {
     input.sourceName,
     input.sourceUrl,
     input.observedDate,
+    true,
     def.standardName,
     input.marketLevel,
     input.priceIdr,
