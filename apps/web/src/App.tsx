@@ -221,6 +221,17 @@ export function App() {
   const [manualPrice, setManualPrice] = useState(47000);
   const [importingManual, setImportingManual] = useState(false);
 
+  const [reqForm, setReqForm] = useState<{
+    targetKg: number;
+    budgetIdr: number;
+    status: 'ACTIVE' | 'PAUSED' | 'CLOSED';
+  }>({
+    targetKg: 500,
+    budgetIdr: 20_000_000,
+    status: 'ACTIVE',
+  });
+  const [savingReq, setSavingReq] = useState(false);
+
   const mobileTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -257,6 +268,14 @@ export function App() {
       selfDeliveryBonusIdr: summary.activePolicy.selfDeliveryBonusIdr,
       qualityCriteria: summary.activePolicy.qualityCriteria,
       reservationTtlMinutes: summary.activePolicy.reservationTtlMinutes,
+    });
+    setReqForm({
+      targetKg: summary.requirement.targetKg,
+      budgetIdr: summary.requirement.budgetIdr,
+      status:
+        summary.requirement.status === 'PAUSED' || summary.requirement.status === 'CLOSED'
+          ? summary.requirement.status
+          : 'ACTIVE',
     });
   };
 
@@ -376,6 +395,42 @@ export function App() {
       });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleRequirementSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (savingReq) return;
+    setSavingReq(true);
+    setFeedback(null);
+    try {
+      const response = await fetch('/api/requirements/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commodityCode: selectedCommodity,
+          targetKg: Number(reqForm.targetKg),
+          budgetIdr: Number(reqForm.budgetIdr),
+          status: reqForm.status,
+        }),
+      });
+      const json = (await response.json()) as DashboardSummary & { error?: string };
+      if (!response.ok) {
+        throw new Error(json.error || 'Gagal memperbarui kuota dan anggaran pembelian.');
+      }
+      setData(json);
+      syncPolicyForm(json);
+      setFeedback({
+        kind: 'success',
+        text: `Kuota ${json.requirement.commodityName} diperbarui menjadi ${json.requirement.targetKg} kg dengan pagu ${formatIdr(json.requirement.budgetIdr)} (status: ${json.requirement.status}).`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyimpan perubahan kuota.',
+      });
+    } finally {
+      setSavingReq(false);
     }
   };
 
@@ -1337,12 +1392,118 @@ export function App() {
 
             {!loading && !error && data && activeView === 'policy' && (
               <>
-                <div>
-                  <h1 className="page-title">Kebijakan Pembelian (Versi {data.activePolicy.version})</h1>
-                  <p className="page-subtitle">
-                    Mesin aturan menghitung usulan batas harga dari komponen biaya, namun aktivasi versi baru tetap memerlukan persetujuan operator.
-                  </p>
+                <div className="ledger-head">
+                  <div>
+                    <h1 className="page-title">
+                      Kebijakan & Kuota: {data.requirement.commodityName} (v{data.activePolicy.version})
+                    </h1>
+                    <p className="page-subtitle">
+                      Atur target kuota, pagu anggaran, status pembelian, dan batas harga negosiasi agen per komoditas.
+                    </p>
+                  </div>
+                  {data.commodities && data.commodities.length > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <label htmlFor="policy-commodity-switcher" className="figure-label" style={{ margin: 0 }}>
+                        Pilih sayuran:
+                      </label>
+                      <select
+                        id="policy-commodity-switcher"
+                        value={selectedCommodity}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setSelectedCommodity(next);
+                          void loadSummary(next);
+                        }}
+                        style={{
+                          minHeight: 44,
+                          padding: '8px 12px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border-strong)',
+                          background: 'var(--bg-surface)',
+                          color: 'var(--ink-primary)',
+                          fontFamily: 'inherit',
+                          fontSize: '0.9rem',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {data.commodities.map((c) => (
+                          <option key={c.code} value={c.code}>
+                            {c.name} (Sisa {c.remainingKg} kg)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
+
+                <form className="panel" onSubmit={handleRequirementSubmit} aria-label="Atur kuota dan anggaran pembelian">
+                  <h2 className="panel-title">Kuota & Anggaran Pembelian</h2>
+                  <p className="panel-desc num">
+                    Saat ini sudah disetujui {data.requirement.approvedKg} kg dan ditahan {data.requirement.heldKg} kg (sisa {data.requirement.remainingKg} kg).
+                  </p>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="req-target-kg">Target kuota (kg)</label>
+                      <input
+                        id="req-target-kg"
+                        type="number"
+                        min={Math.max(1, data.requirement.approvedKg + data.requirement.heldKg)}
+                        step={10}
+                        required
+                        value={reqForm.targetKg}
+                        onChange={(e) =>
+                          setReqForm((prev) => ({ ...prev, targetKg: Number(e.target.value) }))
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="req-budget-idr">Pagu anggaran (Rp)</label>
+                      <input
+                        id="req-budget-idr"
+                        type="number"
+                        min={Math.max(100000, data.requirement.spentIdr + data.requirement.heldBudgetIdr)}
+                        step={100000}
+                        required
+                        value={reqForm.budgetIdr}
+                        onChange={(e) =>
+                          setReqForm((prev) => ({ ...prev, budgetIdr: Number(e.target.value) }))
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="req-status">Status kebutuhan</label>
+                      <select
+                        id="req-status"
+                        value={reqForm.status}
+                        onChange={(e) =>
+                          setReqForm((prev) => ({
+                            ...prev,
+                            status: e.target.value as 'ACTIVE' | 'PAUSED' | 'CLOSED',
+                          }))
+                        }
+                        style={{
+                          minHeight: 44,
+                          padding: '10px 12px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border-strong)',
+                          background: 'var(--bg-surface)',
+                          color: 'var(--ink-primary)',
+                          fontFamily: 'inherit',
+                          fontSize: '0.9375rem',
+                        }}
+                      >
+                        <option value="ACTIVE">ACTIVE (Menerima penawaran)</option>
+                        <option value="PAUSED">PAUSED (Dijeda sementara)</option>
+                        <option value="CLOSED">CLOSED (Ditutup)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="offer-actions" style={{ marginTop: 16 }}>
+                    <button type="submit" className="btn-primary" disabled={savingReq}>
+                      {savingReq ? 'Menyimpan kuota...' : 'Simpan kuota & anggaran'}
+                    </button>
+                  </div>
+                </form>
 
                 <form className="ledger-band" onSubmit={handlePolicySubmit}>
                   <div className="form-grid">

@@ -991,6 +991,84 @@ export async function activateNewPolicy(input: {
   return getDashboardSummary(code);
 }
 
+export async function updatePurchaseRequirement(input: {
+  commodityCode?: string;
+  targetKg: number;
+  budgetIdr: number;
+  status: 'ACTIVE' | 'PAUSED' | 'CLOSED';
+}): Promise<DashboardSummary> {
+  await ensureDemoSeeded();
+  const code = resolveCommodityCode(input.commodityCode);
+  const seed = getSeedConfig(code);
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    await client.query(
+      'SELECT id FROM purchase_requirements WHERE id = $1 FOR UPDATE',
+      [seed.reqId]
+    );
+
+    const capRes = await client.query<{ committed_kg: number; committed_idr: string }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status IN ('ALLOCATED', 'HELD') THEN quantity_kg ELSE 0 END), 0)::float8 AS committed_kg,
+         COALESCE(SUM(CASE WHEN status IN ('ALLOCATED', 'HELD') THEN amount_idr ELSE 0 END), 0)::bigint AS committed_idr
+       FROM capacity_reservations
+       WHERE requirement_id = $1`,
+      [seed.reqId]
+    );
+    const committedKg = Number(capRes.rows[0]?.committed_kg ?? 0);
+    const committedIdr = Number(capRes.rows[0]?.committed_idr ?? 0);
+
+    if (input.targetKg < committedKg) {
+      throw new DomainConflictError(
+        `Target kuota tidak boleh lebih kecil dari volume yang sudah dialokasikan/ditahan (${committedKg} kg).`
+      );
+    }
+    if (input.budgetIdr < committedIdr) {
+      throw new DomainConflictError(
+        `Pagu anggaran tidak boleh lebih kecil dari nilai yang sudah dialokasikan/ditahan (Rp ${committedIdr.toLocaleString('id-ID')}).`
+      );
+    }
+
+    await client.query(
+      `UPDATE purchase_requirements
+       SET target_kg = $2, budget_idr = $3, status = $4, updated_at = NOW()
+       WHERE id = $1`,
+      [seed.reqId, input.targetKg, Math.round(input.budgetIdr), input.status]
+    );
+
+    const polRes = await client.query<{ version: number }>(
+      'SELECT version FROM purchase_policies WHERE requirement_id = $1 AND is_active = TRUE ORDER BY version DESC LIMIT 1',
+      [seed.reqId]
+    );
+    const policyVersion = Number(polRes.rows[0]?.version ?? 1);
+
+    await client.query(
+      `INSERT INTO audit_events (organization_id, actor_type, actor_id, event_type, entity_type, entity_id, policy_version, payload)
+       VALUES ($1, 'OPERATOR', 'Operator (DEMO)', 'REQUIREMENT_UPDATED', 'purchase_requirement', $2, $3, $4::jsonb)`,
+      [
+        DEMO_ORG_ID,
+        seed.reqId,
+        policyVersion,
+        JSON.stringify({
+          detail: `Memperbarui kebutuhan ${code}: target ${input.targetKg} kg, pagu Rp ${Math.round(input.budgetIdr).toLocaleString('id-ID')}, status ${input.status}.`,
+        }),
+      ]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return getDashboardSummary(code);
+}
+
 export async function upsertCallSession(callSid: string, stateValue = 'ACTIVE'): Promise<string> {
   await ensureDemoSeeded();
   const res = await pool.query<{ id: string }>(

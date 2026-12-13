@@ -22,6 +22,7 @@ import {
   NotFoundError,
   resetDemoData,
   runMarketScrapeSync,
+  updatePurchaseRequirement,
   upsertCallSession,
 } from './db/repository.js';
 import {
@@ -248,6 +249,31 @@ app.post('/api/policy', async (request, reply) => {
   }
 
   return activateNewPolicy(parsed.data);
+});
+
+const updateRequirementSchema = z.object({
+  commodityCode: z.string().optional(),
+  targetKg: z.number().positive('Target kuota harus lebih dari 0 kg.'),
+  budgetIdr: z.number().int().positive('Pagu anggaran harus lebih dari Rp 0.'),
+  status: z.enum(['ACTIVE', 'PAUSED', 'CLOSED']),
+});
+
+app.post('/api/requirements/update', async (request, reply) => {
+  const parsed = updateRequirementSchema.safeParse(request.body);
+  if (!parsed.success) {
+    return reply.status(400).send({
+      error: parsed.error.issues[0]?.message ?? 'Input kuota/anggaran tidak valid.',
+    });
+  }
+
+  try {
+    return await updatePurchaseRequirement(parsed.data);
+  } catch (err) {
+    if (err instanceof DomainConflictError) {
+      return reply.status(409).send({ error: err.message });
+    }
+    throw err;
+  }
 });
 
 app.post('/api/demo/reset', async () => {
