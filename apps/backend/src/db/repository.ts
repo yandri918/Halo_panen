@@ -392,7 +392,9 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
       sourceUrl: mkt.source_url,
       observedDate: mkt.observed_date,
       fetchedAtUtc: new Date(mkt.fetched_at).toISOString(),
-      region: 'Wilayah Contoh',
+      region: mkt.source.toLowerCase().includes('siskaperbapo')
+        ? 'Jawa Timur (Rata-rata Provinsi)'
+        : 'Wilayah Contoh',
       marketLevel: mkt.market_level,
       priceIdr: Number(mkt.price_idr),
       unit: mkt.unit,

@@ -561,6 +561,27 @@ async function start() {
 
   await runMigrations();
   await app.listen({ port: PORT, host: HOST });
+
+  // Automatically scrape public SISKAPERBAPO price table on boot (no API key required)
+  void runMarketScrapeSync({
+    url: process.env.MARKET_SCRAPE_URL ?? 'https://siskaperbapo.jatimprov.go.id/',
+    sourceName:
+      process.env.MARKET_SCRAPE_SOURCE ?? 'SISKAPERBAPO Pemprov Jawa Timur (Web Scraping)',
+    marketLevel: 'RETAIL',
+  })
+    .then((res) => {
+      if (res.ok) {
+        app.log.info(
+          { priceIdr: res.validated?.priceIdr, status: res.validated?.validationStatus },
+          'Initial public web scrape succeeded'
+        );
+      } else {
+        app.log.warn({ error: res.error }, 'Initial public web scrape failed, keeping last valid');
+      }
+    })
+    .catch((err) => {
+      app.log.warn({ err }, 'Initial public web scrape threw error');
+    });
 }
 
 start().catch((err) => {

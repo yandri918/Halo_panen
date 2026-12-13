@@ -185,11 +185,9 @@ export function App() {
   const [outboundPhone, setOutboundPhone] = useState('');
   const [callingOutbound, setCallingOutbound] = useState(false);
 
-  const [scrapeUrl, setScrapeUrl] = useState(
-    'https://api-panelhargav2.badanpangan.go.id/api/front/harga-pangan-informasi?province_id=&city_id=&level_harga_id=2'
-  );
-  const [scrapeSource, setScrapeSource] = useState('Panel Harga Pangan Bapanas');
-  const [scrapeLevel, setScrapeLevel] = useState<'PRODUCER' | 'WHOLESALE' | 'RETAIL'>('WHOLESALE');
+  const [scrapeUrl, setScrapeUrl] = useState('https://siskaperbapo.jatimprov.go.id/');
+  const [scrapeSource, setScrapeSource] = useState('SISKAPERBAPO Pemprov Jawa Timur (Web Scraping)');
+  const [scrapeLevel, setScrapeLevel] = useState<'PRODUCER' | 'WHOLESALE' | 'RETAIL'>('RETAIL');
   const [scraping, setScraping] = useState(false);
 
   const [manualSource, setManualSource] = useState('PIHPS Bank Indonesia');

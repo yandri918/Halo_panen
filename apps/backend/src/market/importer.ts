@@ -139,32 +139,35 @@ export function extractCommodityFromPayload(input: {
     }
   }
 
-  // 2. Public HTML extraction: strip tags and search near "Cabai Merah Keriting"
+  // 2. Public HTML extraction: strip scripts/styles/options and scan ALL matches near "Cabai/Cabe Merah Keriting"
   const plainText = payload
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<option[\s\S]*?<\/option>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ');
 
   for (const { code, pattern } of COMMODITY_PATTERNS) {
-    const match = pattern.exec(plainText);
-    if (!match) continue;
-    const windowText = plainText.slice(match.index, match.index + 160);
-    const priceMatch = windowText.match(/(?:Rp\.?\s*)?(\d{2,3}[.,]\d{3})/i);
-    if (priceMatch) {
-      const price = parseIdrPrice(priceMatch[1]);
-      if (price !== null) {
-        return {
-          source,
-          sourceUrl,
-          observedDate: fallbackDate,
-          commodityCode: code,
-          sourceCommodityName: match[0],
-          regionCode,
-          marketLevel,
-          unit: 'kg',
-          priceIdr: price,
-        };
+    const globalPattern = new RegExp(pattern.source, 'gi');
+    let match: RegExpExecArray | null;
+    while ((match = globalPattern.exec(plainText)) !== null) {
+      const windowText = plainText.slice(match.index, match.index + 160);
+      const priceMatch = windowText.match(/(?:Rp\.?\s*)?(\d{2,3}[.,]\d{3})/i);
+      if (priceMatch) {
+        const price = parseIdrPrice(priceMatch[1]);
+        if (price !== null && price >= 2000 && price <= 500000) {
+          return {
+            source,
+            sourceUrl,
+            observedDate: fallbackDate,
+            commodityCode: code,
+            sourceCommodityName: match[0],
+            regionCode,
+            marketLevel,
+            unit: 'kg',
+            priceIdr: price,
+          };
+        }
       }
     }
   }

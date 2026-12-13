@@ -34,19 +34,22 @@ describe('Market Price Scraper & Validator (FR-01 / PRD Section 11)', () => {
     expect(obs?.priceIdr).toBe(47500);
   });
 
-  it('extracts Cabai Merah Keriting from public HTML table', () => {
-    const html = `<table><tr><td>Cabai Merah Keriting</td><td>Rp 49.000 / kg</td></tr></table>`;
+  it('extracts Cabai Merah Keriting from public HTML table skipping dropdown options', () => {
+    const html = `
+      <select><option value="37">Cabe Merah Keriting / kg</option></select>
+      <table><tr><td>24</td><td>Cabe Merah Keriting / kg</td><td>kg</td><td>53.037</td></tr></table>
+    `;
     const obs = extractCommodityFromPayload({
       payload: html,
       contentType: 'text/html',
-      source: 'Portal Harga Pasar Daerah',
-      sourceUrl: 'https://example.go.id/harga',
+      source: 'SISKAPERBAPO Pemprov Jawa Timur (Web Scraping)',
+      sourceUrl: 'https://siskaperbapo.jatimprov.go.id/',
       regionCode: 'ID-DEMO-01',
-      marketLevel: 'WHOLESALE',
+      marketLevel: 'RETAIL',
       fallbackDate: '2026-12-13',
     });
 
-    expect(obs?.priceIdr).toBe(49000);
+    expect(obs?.priceIdr).toBe(53037);
   });
 
   it('quarantines zero/implausible prices and flags >40% jumps for review', () => {
