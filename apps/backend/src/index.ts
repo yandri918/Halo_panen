@@ -28,6 +28,7 @@ import {
 import {
   type AgentSession,
   createAgentSession,
+  markReadbackInterrupted,
   preloadSessionContext,
   runAgentTurn,
   runAgentTurnStream,
@@ -504,6 +505,9 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket) => {
       if (msg.type === 'interrupt') {
         activeAbort?.abort();
         activeAbort = null;
+        if (session) {
+          markReadbackInterrupted(session);
+        }
         app.log.info({ callSid: activeCallSid }, 'Caller interrupted agent response');
         return;
       }

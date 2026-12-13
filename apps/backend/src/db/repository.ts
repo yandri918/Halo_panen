@@ -821,6 +821,7 @@ export async function decideOffer(
   await ensureDemoSeeded();
   const client = await pool.connect();
   let commodityCode = DEFAULT_COMMODITY_CODE;
+  let committed = false;
 
   try {
     await client.query('BEGIN');
@@ -851,16 +852,32 @@ export async function decideOffer(
     commodityCode = offer.commodity_code;
     const reqId = offer.requirement_id;
 
-    if (offer.status === 'ACCEPTED_CONDITIONAL' || offer.status === 'REJECTED') {
-      throw new DomainConflictError('Penawaran ini sudah diputuskan sebelumnya.');
-    }
-
     const reqLock = await client.query(
       'SELECT id, target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE',
       [reqId]
     );
     const reqRow = reqLock.rows[0];
     await releaseExpiredReservations(client);
+
+    // R-07: Re-read offer status after releasing expired reservations and enforce allowed states only
+    const freshStatusRes = await client.query<{ status: string }>(
+      'SELECT status FROM offers WHERE id = $1',
+      [offerId]
+    );
+    const currentStatus = freshStatusRes.rows[0]?.status ?? offer.status;
+    if (currentStatus === 'EXPIRED') {
+      // Persist the expiration transition before rejecting the operator's accept attempt
+      await client.query('COMMIT');
+      committed = true;
+      throw new DomainConflictError(
+        'Penawaran ini sudah kedaluwarsa dan reservasi kapasitasnya telah dilepaskan.'
+      );
+    }
+    if (currentStatus !== 'PENDING_APPROVAL' && currentStatus !== 'EXCEPTION_REQUESTED') {
+      throw new DomainConflictError(
+        `Penawaran ini tidak dapat diputuskan karena statusnya saat ini ${currentStatus}.`
+      );
+    }
 
     const polRes = await client.query(
       'SELECT version FROM purchase_policies WHERE requirement_id = $1 AND is_active = TRUE ORDER BY version DESC LIMIT 1',
@@ -946,8 +963,11 @@ export async function decideOffer(
     }
 
     await client.query('COMMIT');
+    committed = true;
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (!committed) {
+      await client.query('ROLLBACK');
+    }
     throw err;
   } finally {
     client.release();
@@ -1492,6 +1512,18 @@ export async function confirmOfferForAgent(input: {
   try {
     await client.query('BEGIN');
 
+    // Lock requirement row first so simultaneous confirmations serialize cleanly (R-08)
+    const reqLock = await client.query<{
+      status: string;
+      target_kg: string;
+      budget_idr: string;
+    }>(
+      `SELECT status, target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE`,
+      [seed.reqId]
+    );
+    const reqRow = reqLock.rows[0]!;
+
+    // Re-check idempotency after acquiring row lock so simultaneous identical quotes deduplicate cleanly
     const dupRes = await client.query<{ id: string; status: string }>(
       `SELECT id, status FROM offers WHERE idempotency_key = $1 LIMIT 1`,
       [input.idempotencyKey]
@@ -1529,16 +1561,6 @@ export async function confirmOfferForAgent(input: {
         reason: 'Referensi penawaran (quote_id) tidak valid. Hitung penawaran terlebih dahulu.',
       };
     }
-
-    const reqLock = await client.query<{
-      status: string;
-      target_kg: string;
-      budget_idr: string;
-    }>(
-      `SELECT status, target_kg, budget_idr FROM purchase_requirements WHERE id = $1 FOR UPDATE`,
-      [seed.reqId]
-    );
-    const reqRow = reqLock.rows[0]!;
 
     // P0-2: Block confirmation if buyer paused or closed purchasing mid-call
     if (reqRow.status !== 'ACTIVE') {

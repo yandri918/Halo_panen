@@ -39,10 +39,14 @@ export interface LatestQuoteState {
   issuedTurn: number;
 }
 
+export type ConversationStage = 'COLLECTING' | 'AWAITING_CONFIRMATION' | 'CONFIRMED';
+
 export interface AgentSession {
   sessionId: string;
   callSessionId?: string;
   contextSummary?: string;
+  stage: ConversationStage;
+  summaryCompleted: boolean;
   lastUserUtterance: string;
   latestQuote?: LatestQuoteState;
   history: GeminiContent[];
@@ -50,21 +54,31 @@ export interface AgentSession {
   lastToolTrace: Array<{ tool: string; summary: string }>;
 }
 
-const NEGATIVE_OR_CHANGE_PATTERN =
-  /\b(tidak|nggak|enggak|gak|batal|jangan|tunggu|belum|ubah|ganti|revisi|tawar|kurang|terlalu\s+murah|no|cancel|wait|change)\b/i;
+const DISQUALIFYING_CONFIRM_PATTERN =
+  /[?]|\b(tidak|nggak|enggak|gak|batal|jangan|tunggu|belum|ubah|ganti|revisi|tawar|kurang|naik|pikir|nanti|sebentar|kalau|jika|misal|tapi|namun|asal|kapan|kemana|ke\s+mana|dimana|di\s+mana|berapa|bagaimana|kenapa|apa|no|cancel|wait|change|if|but|when|where|how|what|think|maybe)\b/i;
 
 const EXPLICIT_CONFIRM_PATTERN =
-  /\b(ya|iya|setuju|oke|ok|boleh|silakan|kirim|deal|sepakat|lanjut|yes|agree|confirm)\b/i;
+  /\b(setuju|deal|sepakat|agree|confirm|confirmed)\b|\b(ya|iya|oke|ok|yes)\s*,?\s*(saya\s+)?(setuju|boleh|silakan|kirim|lanjut|deal|sepakat|agree|confirm|go\s+ahead)\b/i;
 
 /**
- * Verifies that the farmer's actual utterance contains explicit affirmative confirmation
- * and no cancellation, hesitation, or revision terms (P0-1).
+ * Verifies that the farmer's actual utterance is an unambiguous affirmative confirmation
+ * with no questions, conditionals, hesitation, or revision terms (R-05).
  */
 export function isExplicitFarmerConfirmation(utterance: string): boolean {
   const trimmed = utterance.trim();
   if (!trimmed) return false;
-  if (NEGATIVE_OR_CHANGE_PATTERN.test(trimmed)) return false;
+  if (DISQUALIFYING_CONFIRM_PATTERN.test(trimmed)) return false;
   return EXPLICIT_CONFIRM_PATTERN.test(trimmed);
+}
+
+/**
+ * Invalidates pending confirmation eligibility when the caller interrupts a readback (R-06).
+ */
+export function markReadbackInterrupted(session: AgentSession): void {
+  session.summaryCompleted = false;
+  if (session.stage === 'AWAITING_CONFIRMATION') {
+    session.stage = 'COLLECTING';
+  }
 }
 
 const SYSTEM_INSTRUCTION = `Kamu adalah asisten pembelian hasil pertanian otomatis untuk Pengepul Tani Sejahtera (Halo Panen).
@@ -250,6 +264,8 @@ export function createAgentSession(sessionId: string, callSessionId?: string): A
   return {
     sessionId,
     callSessionId,
+    stage: 'COLLECTING',
+    summaryCompleted: false,
     lastUserUtterance: '',
     history: [],
     turnCount: 0,
@@ -324,7 +340,7 @@ async function executeTool(
           args.negotiationRound !== undefined ? Number(args.negotiationRound) : 0,
       });
       if (calcResult.decision.outcome === 'OFFER_ALLOWED') {
-        // Bind session to the latest valid quote; any new calculation invalidates older quotes
+        // Bind session to the latest valid quote; any new calculation invalidates older quotes and requires a full readback
         session.latestQuote = {
           quoteId: calcResult.quoteId,
           commodityCode: calcResult.commodityCode,
@@ -334,8 +350,12 @@ async function executeTool(
           policyVersion: calcResult.decision.policyVersion,
           issuedTurn: session.turnCount,
         };
+        session.stage = 'COLLECTING';
+        session.summaryCompleted = false;
       } else {
         session.latestQuote = undefined;
+        session.stage = 'COLLECTING';
+        session.summaryCompleted = false;
       }
       return calcResult;
     }
@@ -370,13 +390,22 @@ async function executeTool(
       });
     }
     case 'confirm_offer': {
-      // P0-1: Never fabricate 'Setuju'. Require actual explicit farmer utterance on this turn.
+      // R-05 & R-06: Must be in explicit AWAITING_CONFIRMATION stage after an uninterrupted readback
+      if (session.stage !== 'AWAITING_CONFIRMATION' || !session.summaryCompleted) {
+        return {
+          confirmed: false,
+          reason:
+            'Ringkasan penawaran belum selesai dibacakan atau sempat terpotong interupsi. Bacakan ulang seluruh detail (jumlah, harga, pengiriman, syarat mutu) dan tunggu konfirmasi jelas dari petani.',
+        };
+      }
+
+      // P0-1 & R-05: Never fabricate 'Setuju'. Require unambiguous affirmative utterance.
       const actualUtterance = session.lastUserUtterance.trim();
       if (!isExplicitFarmerConfirmation(actualUtterance)) {
         return {
           confirmed: false,
           reason:
-            'Persetujuan eksplisit dari petani belum diterima pada ucapan terakhir. Bacakan ringkasan lengkap dan tunggu jawaban setuju dari petani terlebih dahulu.',
+            'Persetujuan eksplisit dari petani belum diterima pada ucapan terakhir. Jawab pertanyaan petani atau bacakan ulang ringkasan dan tunggu jawaban setuju yang jelas.',
         };
       }
 
@@ -412,6 +441,8 @@ async function executeTool(
         reqTransport !== activeQuote.transportMode
       ) {
         session.latestQuote = undefined;
+        session.stage = 'COLLECTING';
+        session.summaryCompleted = false;
         return {
           confirmed: false,
           reason:
@@ -420,7 +451,7 @@ async function executeTool(
       }
 
       // P1: Idempotency key tied to quoteId (offer version), not turnCount
-      return confirmOfferForAgent({
+      const confirmRes = await confirmOfferForAgent({
         commodityCode: activeQuote.commodityCode,
         farmerName: String(args.farmerName ?? 'Petani Penelepon'),
         contact: String(args.contact ?? session.sessionId),
@@ -434,6 +465,11 @@ async function executeTool(
         confirmationTranscript: actualUtterance,
         idempotencyKey: `conf-${activeQuote.quoteId}`,
       });
+
+      if (confirmRes.confirmed) {
+        session.stage = 'CONFIRMED';
+      }
+      return confirmRes;
     }
     default:
       return { error: `Unknown tool: ${name}` };
@@ -560,6 +596,11 @@ export async function runAgentTurnStream(
         'Maaf, suara kurang jelas. Bisa diulangi jumlah kilogram dan komoditasnya?';
       if (!hopText.trim()) {
         onToken(finalReply);
+      }
+      // Transition to AWAITING_CONFIRMATION only after an uninterrupted readback of an active quote (R-06)
+      if (!signal?.aborted && session.latestQuote && session.stage !== 'CONFIRMED') {
+        session.summaryCompleted = true;
+        session.stage = 'AWAITING_CONFIRMATION';
       }
       return {
         replyText: finalReply,
