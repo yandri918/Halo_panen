@@ -198,6 +198,7 @@ export function App() {
   });
 
   const [simSessionId, setSimSessionId] = useState<string | null>(null);
+  const [simLang, setSimLang] = useState<'id' | 'en'>('id');
   const [simInput, setSimInput] = useState('');
   const [simSending, setSimSending] = useState(false);
   const [simMessages, setSimMessages] = useState<
@@ -208,6 +209,7 @@ export function App() {
     }>
   >([]);
   const [outboundPhone, setOutboundPhone] = useState('');
+  const [outboundLang, setOutboundLang] = useState<'auto' | 'id' | 'en'>('auto');
   const [callingOutbound, setCallingOutbound] = useState(false);
 
   const [scrapeUrl, setScrapeUrl] = useState('https://siskaperbapo.jatimprov.go.id/');
@@ -452,6 +454,7 @@ export function App() {
         body: JSON.stringify({
           sessionId: simSessionId ?? undefined,
           message,
+          language: simLang,
         }),
       });
       const json = (await response.json()) as {
@@ -490,12 +493,16 @@ export function App() {
       const response = await fetch('/api/calls/outbound', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ toNumber: outboundPhone.trim() }),
+        body: JSON.stringify({
+          toNumber: outboundPhone.trim(),
+          language: outboundLang,
+        }),
       });
       const json = (await response.json()) as {
         callSid?: string;
         status?: string;
         from?: string;
+        language?: 'id' | 'en';
         error?: string;
       };
       if (!response.ok) {
@@ -503,7 +510,7 @@ export function App() {
       }
       setFeedback({
         kind: 'success',
-        text: `Panggilan keluar dikirim dari ${json.from} (SID: ${json.callSid}, status: ${json.status}).`,
+        text: `Panggilan keluar dikirim dari ${json.from} (${json.language === 'en' ? 'English' : 'Bahasa Indonesia'}, SID: ${json.callSid}, status: ${json.status}).`,
       });
     } catch (err) {
       setFeedback({
@@ -1020,17 +1027,49 @@ export function App() {
                           Memakai model Gemini dan mesin aturan yang sama dengan saluran suara Twilio.
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        disabled={simSending || simMessages.length === 0}
-                        onClick={() => {
-                          setSimSessionId(null);
-                          setSimMessages([]);
-                        }}
-                      >
-                        Mulai sesi baru
-                      </button>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <div role="group" aria-label="Bahasa simulator" style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className={simLang === 'id' ? 'btn-primary' : 'btn-secondary'}
+                            aria-pressed={simLang === 'id'}
+                            onClick={() => {
+                              if (simLang !== 'id') {
+                                setSimLang('id');
+                                setSimSessionId(null);
+                                setSimMessages([]);
+                              }
+                            }}
+                          >
+                            ID
+                          </button>
+                          <button
+                            type="button"
+                            className={simLang === 'en' ? 'btn-primary' : 'btn-secondary'}
+                            aria-pressed={simLang === 'en'}
+                            onClick={() => {
+                              if (simLang !== 'en') {
+                                setSimLang('en');
+                                setSimSessionId(null);
+                                setSimMessages([]);
+                              }
+                            }}
+                          >
+                            EN
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={simSending || simMessages.length === 0}
+                          onClick={() => {
+                            setSimSessionId(null);
+                            setSimMessages([]);
+                          }}
+                        >
+                          Mulai sesi baru
+                        </button>
+                      </div>
                     </div>
 
                     <div className="chat-transcript" aria-live="polite">
@@ -1038,7 +1077,9 @@ export function App() {
                         <div className="state-box" style={{ border: 'none', padding: 8 }}>
                           <strong>Belum ada percakapan simulasi.</strong>
                           <p className="page-subtitle" style={{ margin: 0 }}>
-                            Contoh uji: &quot;Halo, saya Pak Budi dari Desa Makmur, mau jual cabai merah keriting 2 kuintal, eh 150 kilo, antar sendiri besok.&quot;
+                            {simLang === 'en'
+                              ? 'Example: "Hello, I am Budi from Malang. I have 120 kg of red curly chili for self-delivery tomorrow."'
+                              : 'Contoh uji: "Halo, saya Pak Budi dari Desa Makmur, mau jual cabai merah keriting 2 kuintal, eh 150 kilo, antar sendiri besok."'}
                           </p>
                         </div>
                       ) : (
@@ -1068,7 +1109,11 @@ export function App() {
                       <input
                         id="sim-message"
                         type="text"
-                        placeholder="Ketik ucapan petani dalam bahasa Indonesia..."
+                        placeholder={
+                          simLang === 'en'
+                            ? 'Type farmer utterance in English...'
+                            : 'Ketik ucapan petani dalam bahasa Indonesia...'
+                        }
                         value={simInput}
                         disabled={simSending}
                         onChange={(e) => setSimInput(e.target.value)}
@@ -1082,7 +1127,7 @@ export function App() {
                   <aside className="panel" aria-label="Panggilan keluar Twilio">
                     <h2 className="panel-title">Uji Telepon Nyata (Twilio)</h2>
                     <p className="panel-desc">
-                      Panggilan keluar menggunakan nomor Twilio +16067157217 dan Conversation Relay bahasa Indonesia.
+                      Panggilan keluar menggunakan nomor Twilio +16067157217 dan Conversation Relay bilingual (otomatis +62 Bahasa Indonesia, negara lain English).
                     </p>
                     <form onSubmit={handleOutboundCall} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                       <div className="field">
@@ -1090,11 +1135,33 @@ export function App() {
                         <input
                           id="outbound-phone"
                           type="tel"
-                          placeholder="+62812xxxxxxxx"
+                          placeholder="+62812xxxxxxxx atau +1415xxxxxxxx"
                           required
                           value={outboundPhone}
                           onChange={(e) => setOutboundPhone(e.target.value)}
                         />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="outbound-lang">Bahasa suara panggilan</label>
+                        <select
+                          id="outbound-lang"
+                          value={outboundLang}
+                          onChange={(e) => setOutboundLang(e.target.value as 'auto' | 'id' | 'en')}
+                          style={{
+                            minHeight: 44,
+                            padding: '10px 12px',
+                            borderRadius: 6,
+                            border: '1px solid var(--border-strong)',
+                            background: 'var(--bg-surface)',
+                            color: 'var(--ink-primary)',
+                            fontFamily: 'inherit',
+                            fontSize: '0.9375rem',
+                          }}
+                        >
+                          <option value="auto">Otomatis dari kode negara (+62 = ID, lainnya = EN)</option>
+                          <option value="id">Bahasa Indonesia (id-ID)</option>
+                          <option value="en">English (en-US)</option>
+                        </select>
                       </div>
                       <button type="submit" className="btn-primary" disabled={callingOutbound}>
                         {callingOutbound ? 'Menghubungi...' : 'Panggil nomor ini'}

@@ -33,6 +33,7 @@ import {
   runAgentTurn,
   runAgentTurnStream,
 } from './voice/agent.js';
+import { getTwilioVoiceConfig, resolveLanguage } from './voice/language.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -133,11 +134,15 @@ app.post('/api/public/chat', async (request, reply) => {
     return reply.status(400).send({ error: 'Pesan tidak boleh kosong.' });
   }
 
+  const lang = parsed.data.language ?? 'id';
   const sessionId = parsed.data.sessionId ?? `pub-${crypto.randomUUID().slice(0, 8)}`;
   let session = publicChatSessions.get(sessionId);
   if (!session) {
-    session = createAgentSession(sessionId);
+    session = createAgentSession(sessionId, undefined, lang);
     publicChatSessions.set(sessionId, session);
+  } else if (parsed.data.language && session.language !== parsed.data.language) {
+    session.language = parsed.data.language;
+    session.contextSummary = undefined;
   }
 
   const result = await runAgentTurn(session, parsed.data.message);
@@ -145,6 +150,7 @@ app.post('/api/public/chat', async (request, reply) => {
 
   return {
     sessionId,
+    language: session.language,
     replyText: result.replyText,
     remainingKg: summary.requirement.remainingKg,
   };
@@ -163,16 +169,18 @@ app.post('/twilio/sms', async (request, reply) => {
   const body = (request.body ?? {}) as { From?: string; Body?: string; MessageSid?: string };
   const from = (body.From ?? '').trim();
   const incomingText = (body.Body ?? '').trim();
+  const lang = resolveLanguage(undefined, from);
+  const voiceCfg = getTwilioVoiceConfig(lang);
 
   if (!from || !incomingText) {
-    const emptyTwiml = `<?xml version="1.0" encoding="UTF-8"?><Response><Message>Halo, silakan kirim nama Anda, jumlah panen (kg), dan cara pengiriman untuk menawarkan hasil panen ke Pengepul Tani Sejahtera.</Message></Response>`;
+    const emptyTwiml = `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(voiceCfg.smsEmptyReply)}</Message></Response>`;
     return reply.type('text/xml').send(emptyTwiml);
   }
 
   const callerKey = `sms-${crypto.createHash('sha256').update(from).digest('hex').slice(0, 12)}`;
   let session = smsSessions.get(callerKey);
   if (!session) {
-    session = createAgentSession(callerKey);
+    session = createAgentSession(callerKey, undefined, lang);
     smsSessions.set(callerKey, session);
   }
 
@@ -181,8 +189,8 @@ app.post('/twilio/sms', async (request, reply) => {
     const twiml = `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(replyText)}</Message></Response>`;
     return reply.type('text/xml').send(twiml);
   } catch (err) {
-    app.log.error({ err, callerKey }, 'Failed to process Twilio SMS turn');
-    const errTwiml = `<?xml version="1.0" encoding="UTF-8"?><Response><Message>Maaf, sistem sedang sibuk. Silakan kirim ulang pesan Anda sebentar lagi.</Message></Response>`;
+    app.log.error({ err, callerKey, lang }, 'Failed to process Twilio SMS turn');
+    const errTwiml = `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(voiceCfg.smsErrorReply)}</Message></Response>`;
     return reply.type('text/xml').send(errTwiml);
   }
 });
@@ -320,6 +328,7 @@ app.post('/api/market/import', async (request, reply) => {
 const chatSimSchema = z.object({
   sessionId: z.string().min(1).max(80).optional(),
   message: z.string().trim().min(1).max(500),
+  language: z.enum(['id', 'en']).optional(),
 });
 
 app.post('/api/simulator/chat', async (request, reply) => {
@@ -328,11 +337,15 @@ app.post('/api/simulator/chat', async (request, reply) => {
     return reply.status(400).send({ error: 'Pesan simulasi tidak boleh kosong.' });
   }
 
+  const lang = parsed.data.language ?? 'id';
   const sessionId = parsed.data.sessionId ?? `sim-${crypto.randomUUID().slice(0, 8)}`;
   let session = simulatorSessions.get(sessionId);
   if (!session) {
-    session = createAgentSession(sessionId);
+    session = createAgentSession(sessionId, undefined, lang);
     simulatorSessions.set(sessionId, session);
+  } else if (parsed.data.language && session.language !== parsed.data.language) {
+    session.language = parsed.data.language;
+    session.contextSummary = undefined;
   }
 
   const result = await runAgentTurn(session, parsed.data.message);
@@ -340,6 +353,7 @@ app.post('/api/simulator/chat', async (request, reply) => {
 
   return {
     sessionId,
+    language: session.language,
     replyText: result.replyText,
     toolTrace: result.toolTrace,
     metrics: result.metrics,
@@ -352,6 +366,7 @@ const outboundCallSchema = z.object({
     .string()
     .trim()
     .regex(/^\+[1-9]\d{7,14}$/, 'Gunakan format E.164, misalnya +628123456789 atau +819012345678'),
+  language: z.enum(['auto', 'id', 'en']).default('auto'),
 });
 
 app.post('/api/calls/outbound', async (request, reply) => {
@@ -377,10 +392,12 @@ app.post('/api/calls/outbound', async (request, reply) => {
     });
   }
 
+  const resolvedLang = resolveLanguage(parsed.data.language, parsed.data.toNumber);
+
   const body = new URLSearchParams({
     To: parsed.data.toNumber,
     From: from,
-    Url: `${baseUrl.replace(/\/$/, '')}/twilio/voice`,
+    Url: `${baseUrl.replace(/\/$/, '')}/twilio/voice?lang=${resolvedLang}`,
     Method: 'POST',
   });
 
@@ -412,6 +429,7 @@ app.post('/api/calls/outbound', async (request, reply) => {
     callSid: twilioJson.sid,
     status: twilioJson.status ?? 'queued',
     from,
+    language: resolvedLang,
   };
 });
 
@@ -454,21 +472,33 @@ app.post('/api/simulator/evaluate-offer', async (request, reply) => {
   return { normalized, decision };
 });
 
-app.post('/twilio/voice', async (_request, reply) => {
-  const wsUrl = PUBLIC_BASE_URL.replace(/^http/i, 'ws').replace(/\/$/, '') + '/ws/conversation-relay';
-  const welcomeGreeting =
-    'Halo, ini asisten pembelian otomatis dari Pengepul Tani Sejahtera. Boleh sebutkan nama Anda dan hasil panen yang ingin ditawarkan?';
+app.post('/twilio/voice', async (request, reply) => {
+  const query = (request.query ?? {}) as { lang?: string };
+  const body = (request.body ?? {}) as { From?: string; To?: string; Direction?: string };
+  const direction = (body.Direction ?? '').toLowerCase();
+  const counterpartyPhone = direction.startsWith('outbound') ? body.To : body.From;
+  const lang = resolveLanguage(query.lang, counterpartyPhone);
+  const voiceCfg = getTwilioVoiceConfig(lang);
+
+  const wsUrl =
+    PUBLIC_BASE_URL.replace(/^http/i, 'ws').replace(/\/$/, '') +
+    `/ws/conversation-relay?lang=${lang}`;
+
+  app.log.info(
+    { lang, twilioLanguage: voiceCfg.twilioLanguage, direction: body.Direction ?? 'inbound' },
+    'Serving Twilio ConversationRelay TwiML'
+  );
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
     <ConversationRelay
-      url="${wsUrl}"
-      language="id-ID"
-      ttsProvider="Google"
-      transcriptionProvider="Deepgram"
-      speechModel="nova-2-general"
-      welcomeGreeting="${welcomeGreeting}"
+      url="${escapeXml(wsUrl)}"
+      language="${voiceCfg.twilioLanguage}"
+      ttsProvider="${voiceCfg.ttsProvider}"
+      transcriptionProvider="${voiceCfg.transcriptionProvider}"
+      speechModel="${voiceCfg.speechModel}"
+      welcomeGreeting="${escapeXml(voiceCfg.welcomeGreeting)}"
       interruptible="true"
     />
   </Connect>
@@ -477,12 +507,16 @@ app.post('/twilio/voice', async (_request, reply) => {
   return reply.type('text/xml').send(twiml);
 });
 
-app.get('/ws/conversation-relay', { websocket: true }, (socket) => {
+app.get('/ws/conversation-relay', { websocket: true }, (socket, request) => {
+  const query = (request.query ?? {}) as { lang?: string };
+  const sessionLang = resolveLanguage(query.lang);
+  const voiceCfg = getTwilioVoiceConfig(sessionLang);
+
   let session: AgentSession | null = null;
   let activeCallSid: string | null = null;
   let activeAbort: AbortController | null = null;
 
-  app.log.info('Conversation Relay WebSocket connected');
+  app.log.info({ lang: sessionLang }, 'Conversation Relay WebSocket connected');
 
   socket.on('message', async (raw: { toString(): string }) => {
     try {
@@ -496,9 +530,12 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket) => {
       if (msg.type === 'setup' && msg.callSid) {
         activeCallSid = msg.callSid;
         const callSessionId = await upsertCallSession(msg.callSid, 'ACTIVE');
-        session = createAgentSession(msg.callSid, callSessionId);
+        session = createAgentSession(msg.callSid, callSessionId, sessionLang);
         await preloadSessionContext(session);
-        app.log.info({ callSid: msg.callSid }, 'Twilio Conversation Relay session setup');
+        app.log.info(
+          { callSid: msg.callSid, lang: sessionLang },
+          'Twilio Conversation Relay session setup'
+        );
         return;
       }
 
@@ -515,7 +552,7 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket) => {
       if (msg.type === 'prompt' && msg.voicePrompt) {
         if (!session) {
           const fallbackId = activeCallSid ?? `ws-${crypto.randomUUID().slice(0, 8)}`;
-          session = createAgentSession(fallbackId);
+          session = createAgentSession(fallbackId, undefined, sessionLang);
         }
 
         activeAbort?.abort();
@@ -550,6 +587,7 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket) => {
           app.log.info(
             {
               callSid: activeCallSid,
+              lang: sessionLang,
               firstTokenMs: metrics.firstTokenMs,
               llmMs: metrics.llmMs,
               toolMs: metrics.toolMs,
@@ -563,11 +601,11 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket) => {
       if (err instanceof Error && err.name === 'AbortError') {
         return;
       }
-      app.log.error({ err }, 'Failed to handle Conversation Relay message');
+      app.log.error({ err, lang: sessionLang }, 'Failed to handle Conversation Relay message');
       socket.send(
         JSON.stringify({
           type: 'text',
-          token: 'Maaf, ada kendala teknis sebentar. Boleh diulangi ucapan terakhir Anda?',
+          token: voiceCfg.errorReply,
           last: true,
         })
       );

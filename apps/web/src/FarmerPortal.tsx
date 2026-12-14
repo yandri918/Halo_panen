@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
 
+type PortalLang = 'id' | 'en';
+type CallbackLangPref = 'auto' | PortalLang;
+
 interface PublicFarmerInfo {
   isDemoData: boolean;
   organizationName: string;
@@ -38,12 +41,130 @@ const formatIdr = (amount: number) =>
     maximumFractionDigits: 0,
   }).format(amount);
 
+function previewPhoneLanguage(phone: string): PortalLang {
+  const cleaned = phone.replace(/[\s()-]/g, '').trim();
+  if (!cleaned) return 'id';
+  if (cleaned.startsWith('+62') || cleaned.startsWith('08') || /^62\d{7,}$/.test(cleaned)) {
+    return 'id';
+  }
+  return 'en';
+}
+
+const COPY = {
+  id: {
+    portalSubtitle: 'Saluran Penawaran Panen Petani',
+    demoTag: 'MODE DEMO: DATA CONTOH',
+    buyerDesk: 'Buka meja pengepul',
+    loadingTitle: 'Memuat informasi pembelian...',
+    loadingDesc: 'Mengambil kebutuhan komoditas dan saluran komunikasi aktif.',
+    errorTitle: 'Gagal memuat halaman',
+    errorLoad: 'Gagal memuat informasi kebutuhan pembelian. Silakan muat ulang halaman ini.',
+    reload: 'Muat ulang',
+    pageTitle: 'Tawarkan Hasil Panen ke Pengepul',
+    pageSubtitle: (num: string) =>
+      `Pilih cara yang paling nyaman: telepon langsung, minta ditelepon balik, kirim SMS ke ${num}, atau tulis pesan di bawah.`,
+    ledgerTitle: 'Daftar Sayuran yang Sedang Dibeli',
+    periodPrefix: 'Periode penerimaan:',
+    statusPrefix: 'Status:',
+    activeCommodities: (n: number) => `${n} komoditas aktif`,
+    colCommodity: 'Sayuran',
+    colRemaining: 'Sisa Kuota',
+    colBonus: 'Bonus Antar Sendiri',
+    colReference: 'Referensi Pasar / kg',
+    chatTitle: 'Kirim Pesan Penawaran',
+    chatDesc: 'Tulis nama, jumlah panen, tanggal siap, dan cara antar atau jemput.',
+    newChat: 'Percakapan baru',
+    emptyChatTitle: 'Belum ada pesan.',
+    emptyChatExample:
+      'Contoh: "Halo, saya Pak Ahmad dari Desa Sukamaju, mau jual cabai merah keriting 80 kilo, antar sendiri besok."',
+    roleFarmer: 'Anda (Petani)',
+    roleAgent: 'Asisten Halo Panen',
+    chatPlaceholder: 'Tulis penawaran panen Anda di sini...',
+    chatSend: 'Kirim pesan',
+    chatSending: 'Mengirim...',
+    callTitle: 'Telepon atau SMS Langsung',
+    callDesc:
+      'Panggilan masuk dan SMS otomatis menyesuaikan bahasa dari kode negara nomor Anda (+62 Bahasa Indonesia, nomor negara lain Bahasa Inggris).',
+    callNow: (num: string) => `Telepon ${num}`,
+    smsNow: (num: string) => `Kirim SMS ke ${num}`,
+    callbackTitle: 'Minta Ditelepon Balik (Hemat Pulsa)',
+    callbackDesc:
+      'Masukkan nomor HP Anda agar asisten suara Halo Panen yang menelepon Anda.',
+    phoneLabel: 'Nomor HP Anda (format +62 / +1 / +81)',
+    langLabel: 'Bahasa panggilan suara',
+    langAuto: 'Otomatis dari kode negara (+62 = ID, lainnya = EN)',
+    langId: 'Bahasa Indonesia',
+    langEn: 'English',
+    detectedPrefix: 'Bahasa suara yang akan dipakai:',
+    callbackBtn: 'Minta ditelepon sekarang',
+    callbackCalling: 'Menghubungi...',
+    callbackSuccess: (from: string, lang: PortalLang) =>
+      `Permintaan telepon dikirim (${lang === 'en' ? 'English' : 'Bahasa Indonesia'}). Nomor ${from} akan segera menghubungi Anda.`,
+    callbackError: 'Gagal mengirim permintaan panggilan.',
+    chatError: 'Gagal mengirim pesan. Silakan coba lagi.',
+  },
+  en: {
+    portalSubtitle: 'Farmer Harvest Offer Portal',
+    demoTag: 'DEMO MODE: SAMPLE DATA',
+    buyerDesk: 'Open buyer desk',
+    loadingTitle: 'Loading procurement details...',
+    loadingDesc: 'Fetching active commodity quotas and voice channels.',
+    errorTitle: 'Failed to load page',
+    errorLoad: 'Unable to load procurement information. Please reload this page.',
+    reload: 'Reload',
+    pageTitle: 'Sell Your Harvest with a Phone Call',
+    pageSubtitle: (num: string) =>
+      `Choose your preferred channel: call directly, request a callback, text ${num}, or chat below.`,
+    ledgerTitle: 'Active Vegetable Procurement List',
+    periodPrefix: 'Receiving window:',
+    statusPrefix: 'Status:',
+    activeCommodities: (n: number) => `${n} active commodities`,
+    colCommodity: 'Commodity',
+    colRemaining: 'Remaining Quota',
+    colBonus: 'Self-Delivery Bonus',
+    colReference: 'Market Reference / kg',
+    chatTitle: 'Send a Harvest Offer',
+    chatDesc: 'Share your name, commodity, quantity, ready date, and delivery method.',
+    newChat: 'New conversation',
+    emptyChatTitle: 'No messages yet.',
+    emptyChatExample:
+      'Example: "Hello, I am Budi from Malang. I have 100 kg of red curly chili for self-delivery tomorrow."',
+    roleFarmer: 'You (Farmer)',
+    roleAgent: 'Halo Panen Assistant',
+    chatPlaceholder: 'Type your harvest offer here...',
+    chatSend: 'Send message',
+    chatSending: 'Sending...',
+    callTitle: 'Call or Text Directly',
+    callDesc:
+      'Inbound calls and SMS automatically detect language by country code (+62 Indonesian, other countries English).',
+    callNow: (num: string) => `Call ${num}`,
+    smsNow: (num: string) => `Send SMS to ${num}`,
+    callbackTitle: 'Request an AI Voice Callback',
+    callbackDesc:
+      'Enter your phone number and the Halo Panen voice assistant will call you right away.',
+    phoneLabel: 'Your phone number (E.164, e.g. +1... or +62...)',
+    langLabel: 'Voice call language',
+    langAuto: 'Auto by country code (+62 = Indonesian, others = English)',
+    langId: 'Bahasa Indonesia',
+    langEn: 'English',
+    detectedPrefix: 'Selected voice language:',
+    callbackBtn: 'Request callback now',
+    callbackCalling: 'Calling...',
+    callbackSuccess: (from: string, lang: PortalLang) =>
+      `Callback queued (${lang === 'en' ? 'English' : 'Bahasa Indonesia'}). Our number ${from} will call you shortly.`,
+    callbackError: 'Failed to request a callback.',
+    chatError: 'Failed to send message. Please try again.',
+  },
+};
+
 export function FarmerPortal() {
+  const [lang, setLang] = useState<PortalLang>('id');
   const [info, setInfo] = useState<PublicFarmerInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [phoneInput, setPhoneInput] = useState('');
+  const [callbackLang, setCallbackLang] = useState<CallbackLangPref>('auto');
   const [calling, setCalling] = useState(false);
   const [callFeedback, setCallFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(
     null
@@ -55,18 +176,20 @@ export function FarmerPortal() {
   const [messages, setMessages] = useState<Array<{ role: 'farmer' | 'agent'; text: string }>>([]);
   const [chatError, setChatError] = useState<string | null>(null);
 
+  const t = COPY[lang];
+
   const loadInfo = async () => {
     setLoading(true);
     setError(null);
     try {
       const response = await fetch('/api/public/info');
       if (!response.ok) {
-        throw new Error(`Server mengembalikan status ${response.status}.`);
+        throw new Error(`HTTP ${response.status}`);
       }
       const json = (await response.json()) as PublicFarmerInfo;
       setInfo(json);
     } catch {
-      setError('Gagal memuat informasi kebutuhan pembelian. Silakan muat ulang halaman ini.');
+      setError(COPY[lang].errorLoad);
     } finally {
       setLoading(false);
     }
@@ -75,6 +198,17 @@ export function FarmerPortal() {
   useEffect(() => {
     void loadInfo();
   }, []);
+
+  const switchPortalLang = (nextLang: PortalLang) => {
+    if (nextLang === lang) return;
+    setLang(nextLang);
+    setChatSessionId(null);
+    setMessages([]);
+    setChatError(null);
+  };
+
+  const effectiveCallbackLang: PortalLang =
+    callbackLang === 'auto' ? previewPhoneLanguage(phoneInput) : callbackLang;
 
   const handleRequestCall = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -86,24 +220,28 @@ export function FarmerPortal() {
       const response = await fetch('/api/calls/outbound', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ toNumber: phoneInput.trim() }),
+        body: JSON.stringify({
+          toNumber: phoneInput.trim(),
+          language: callbackLang,
+        }),
       });
       const json = (await response.json()) as {
         callSid?: string;
         from?: string;
+        language?: PortalLang;
         error?: string;
       };
       if (!response.ok) {
-        throw new Error(json.error || 'Gagal meminta panggilan dari agen.');
+        throw new Error(json.error || t.callbackError);
       }
       setCallFeedback({
         kind: 'success',
-        text: `Permintaan telepon dikirim. Nomor ${json.from} akan segera menghubungi Anda.`,
+        text: t.callbackSuccess(json.from ?? info?.voiceNumber ?? '', json.language ?? effectiveCallbackLang),
       });
     } catch (err) {
       setCallFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Gagal mengirim permintaan panggilan.',
+        text: err instanceof Error ? err.message : t.callbackError,
       });
     } finally {
       setCalling(false);
@@ -127,6 +265,7 @@ export function FarmerPortal() {
         body: JSON.stringify({
           sessionId: chatSessionId ?? undefined,
           message,
+          language: lang,
         }),
       });
       const json = (await response.json()) as {
@@ -136,7 +275,7 @@ export function FarmerPortal() {
         error?: string;
       };
       if (!response.ok || !json.replyText) {
-        throw new Error(json.error || 'Gagal memproses pesan penawaran.');
+        throw new Error(json.error || t.chatError);
       }
       if (json.sessionId) setChatSessionId(json.sessionId);
       if (typeof json.remainingKg === 'number') {
@@ -144,9 +283,7 @@ export function FarmerPortal() {
       }
       setMessages((prev) => [...prev, { role: 'agent', text: json.replyText! }]);
     } catch (err) {
-      setChatError(
-        err instanceof Error ? err.message : 'Gagal mengirim pesan. Silakan coba lagi.'
-      );
+      setChatError(err instanceof Error ? err.message : t.chatError);
     } finally {
       setSendingChat(false);
     }
@@ -161,14 +298,36 @@ export function FarmerPortal() {
               Halo Panen
             </strong>
             <div className="topbar-meta">
-              {info ? info.organizationName : 'Saluran Penawaran Panen Petani'}
+              {info ? info.organizationName : t.portalSubtitle}
             </div>
           </div>
         </div>
         <div className="topbar-actions">
-          {info?.isDemoData && <span className="demo-tag">MODE DEMO: DATA CONTOH</span>}
-          <a href="/" className="btn-secondary" style={{ display: 'inline-flex', alignItems: 'center', textDecoration: 'none' }}>
-            Buka meja pengepul
+          <div role="group" aria-label="Language" style={{ display: 'inline-flex', gap: 6 }}>
+            <button
+              type="button"
+              className={lang === 'id' ? 'btn-primary' : 'btn-secondary'}
+              aria-pressed={lang === 'id'}
+              onClick={() => switchPortalLang('id')}
+            >
+              ID
+            </button>
+            <button
+              type="button"
+              className={lang === 'en' ? 'btn-primary' : 'btn-secondary'}
+              aria-pressed={lang === 'en'}
+              onClick={() => switchPortalLang('en')}
+            >
+              EN
+            </button>
+          </div>
+          {info?.isDemoData && <span className="demo-tag">{t.demoTag}</span>}
+          <a
+            href="/"
+            className="btn-secondary"
+            style={{ display: 'inline-flex', alignItems: 'center', textDecoration: 'none' }}
+          >
+            {t.buyerDesk}
           </a>
         </div>
       </header>
@@ -176,19 +335,17 @@ export function FarmerPortal() {
       <main id="main-content" className="content" style={{ margin: '0 auto' }}>
         {loading && (
           <section className="state-box" aria-live="polite">
-            <h1 className="page-title">Memuat informasi pembelian...</h1>
-            <p className="page-subtitle">
-              Mengambil kebutuhan komoditas dan saluran komunikasi aktif.
-            </p>
+            <h1 className="page-title">{t.loadingTitle}</h1>
+            <p className="page-subtitle">{t.loadingDesc}</p>
           </section>
         )}
 
         {!loading && error && (
           <section className="state-box notice-error" role="alert">
-            <h1 className="page-title">Gagal memuat halaman</h1>
+            <h1 className="page-title">{t.errorTitle}</h1>
             <p style={{ margin: 0 }}>{error}</p>
             <button type="button" className="btn-primary" onClick={() => void loadInfo()}>
-              Muat ulang
+              {t.reload}
             </button>
           </section>
         )}
@@ -196,22 +353,21 @@ export function FarmerPortal() {
         {!loading && !error && info && (
           <>
             <div>
-              <h1 className="page-title">Tawarkan Hasil Panen ke Pengepul</h1>
-              <p className="page-subtitle">
-                Pilih cara yang paling nyaman: telepon langsung, minta ditelepon balik, kirim SMS ke {info.voiceNumber}, atau tulis pesan di bawah.
-              </p>
+              <h1 className="page-title">{t.pageTitle}</h1>
+              <p className="page-subtitle">{t.pageSubtitle(info.voiceNumber)}</p>
             </div>
 
-            <section className="ledger-band" aria-label="Kebutuhan pembelian aktif">
+            <section className="ledger-band" aria-label={t.ledgerTitle}>
               <div className="ledger-head">
                 <div>
-                  <h2 className="ledger-commodity">Daftar Sayuran yang Sedang Dibeli</h2>
+                  <h2 className="ledger-commodity">{t.ledgerTitle}</h2>
                   <p className="ledger-period">
-                    Periode penerimaan: {info.periodLabel} | Status: <strong>{info.status}</strong>
+                    {t.periodPrefix} {info.periodLabel} | {t.statusPrefix}{' '}
+                    <strong>{info.status}</strong>
                   </p>
                 </div>
                 <span className="status-tag status-accepted num">
-                  {info.commodities?.length ?? 1} komoditas aktif
+                  {t.activeCommodities(info.commodities?.length ?? 1)}
                 </span>
               </div>
 
@@ -220,10 +376,10 @@ export function FarmerPortal() {
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Sayuran</th>
-                        <th>Sisa Kuota</th>
-                        <th>Bonus Antar Sendiri</th>
-                        <th>Referensi Pasar / kg</th>
+                        <th>{t.colCommodity}</th>
+                        <th>{t.colRemaining}</th>
+                        <th>{t.colBonus}</th>
+                        <th>{t.colReference}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -248,11 +404,11 @@ export function FarmerPortal() {
               ) : (
                 <dl className="kv-list">
                   <div className="kv-row">
-                    <dt>Komoditas</dt>
+                    <dt>{t.colCommodity}</dt>
                     <dd>{info.commodityName}</dd>
                   </div>
                   <div className="kv-row">
-                    <dt>Kriteria mutu</dt>
+                    <dt>Quality</dt>
                     <dd>{info.qualityCriteria}</dd>
                   </div>
                 </dl>
@@ -260,12 +416,12 @@ export function FarmerPortal() {
             </section>
 
             <div className="workspace-split">
-              <section className="panel" aria-label="Kirim pesan penawaran">
+              <section className="panel" aria-label={t.chatTitle}>
                 <div className="ledger-head" style={{ marginBottom: 12 }}>
                   <div>
-                    <h2 className="panel-title">Kirim Pesan Penawaran</h2>
+                    <h2 className="panel-title">{t.chatTitle}</h2>
                     <p className="panel-desc" style={{ marginBottom: 0 }}>
-                      Tulis nama, jumlah panen, tanggal siap, dan cara antar atau jemput.
+                      {t.chatDesc}
                     </p>
                   </div>
                   <button
@@ -278,7 +434,7 @@ export function FarmerPortal() {
                       setChatError(null);
                     }}
                   >
-                    Percakapan baru
+                    {t.newChat}
                   </button>
                 </div>
 
@@ -291,9 +447,9 @@ export function FarmerPortal() {
                 <div className="chat-transcript" aria-live="polite">
                   {messages.length === 0 ? (
                     <div className="state-box" style={{ border: 'none', padding: 8 }}>
-                      <strong>Belum ada pesan.</strong>
+                      <strong>{t.emptyChatTitle}</strong>
                       <p className="page-subtitle" style={{ margin: 0 }}>
-                        Contoh: &quot;Halo, saya Pak Ahmad dari Desa Sukamaju, mau jual cabai merah keriting 80 kilo, antar sendiri besok.&quot;
+                        {t.emptyChatExample}
                       </p>
                     </div>
                   ) : (
@@ -303,7 +459,7 @@ export function FarmerPortal() {
                         className={`chat-msg ${msg.role === 'farmer' ? 'is-farmer' : 'is-agent'}`}
                       >
                         <p className="chat-role">
-                          {msg.role === 'farmer' ? 'Anda (Petani)' : 'Asisten Halo Panen'}
+                          {msg.role === 'farmer' ? t.roleFarmer : t.roleAgent}
                         </p>
                         <div>{msg.text}</div>
                       </div>
@@ -313,27 +469,25 @@ export function FarmerPortal() {
 
                 <form className="chat-form" onSubmit={handleSendChat}>
                   <label htmlFor="farmer-chat-input" className="skip-link">
-                    Tulis pesan penawaran
+                    {t.chatTitle}
                   </label>
                   <input
                     id="farmer-chat-input"
                     type="text"
-                    placeholder="Tulis penawaran panen Anda di sini..."
+                    placeholder={t.chatPlaceholder}
                     value={chatInput}
                     disabled={sendingChat}
                     onChange={(e) => setChatInput(e.target.value)}
                   />
                   <button type="submit" className="btn-primary" disabled={sendingChat || !chatInput.trim()}>
-                    {sendingChat ? 'Mengirim...' : 'Kirim pesan'}
+                    {sendingChat ? t.chatSending : t.chatSend}
                   </button>
                 </form>
               </section>
 
-              <aside className="panel" aria-label="Telepon dan SMS">
-                <h2 className="panel-title">Telepon atau SMS Langsung</h2>
-                <p className="panel-desc">
-                  Anda dapat menelpon atau mengirim SMS langsung ke nomor pengepul tanpa membuka halaman web.
-                </p>
+              <aside className="panel" aria-label={t.callTitle}>
+                <h2 className="panel-title">{t.callTitle}</h2>
+                <p className="panel-desc">{t.callDesc}</p>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 20 }}>
                   <a
@@ -341,24 +495,22 @@ export function FarmerPortal() {
                     className="btn-primary"
                     style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', textDecoration: 'none' }}
                   >
-                    Telepon {info.voiceNumber}
+                    {t.callNow(info.voiceNumber)}
                   </a>
                   <a
                     href={`sms:${info.voiceNumber}`}
                     className="btn-secondary"
                     style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', textDecoration: 'none' }}
                   >
-                    Kirim SMS ke {info.voiceNumber}
+                    {t.smsNow(info.voiceNumber)}
                   </a>
                 </div>
 
                 <div style={{ paddingTop: 16, borderTop: '1px solid var(--border-subtle)' }}>
                   <h3 className="panel-title" style={{ fontSize: '0.95rem' }}>
-                    Minta Ditelepon Balik (Hemat Pulsa)
+                    {t.callbackTitle}
                   </h3>
-                  <p className="panel-desc">
-                    Masukkan nomor HP Anda agar asisten suara Halo Panen yang menelepon Anda.
-                  </p>
+                  <p className="panel-desc">{t.callbackDesc}</p>
 
                   {callFeedback && (
                     <div
@@ -377,18 +529,48 @@ export function FarmerPortal() {
                     style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
                   >
                     <div className="field">
-                      <label htmlFor="farmer-callback-phone">Nomor HP Anda (format +62 / +81)</label>
+                      <label htmlFor="farmer-callback-phone">{t.phoneLabel}</label>
                       <input
                         id="farmer-callback-phone"
                         type="tel"
-                        placeholder="+62812xxxxxxxx"
+                        placeholder={lang === 'en' ? '+1415xxxxxxxx' : '+62812xxxxxxxx'}
                         required
                         value={phoneInput}
                         onChange={(e) => setPhoneInput(e.target.value)}
                       />
                     </div>
+                    <div className="field">
+                      <label htmlFor="farmer-callback-lang">{t.langLabel}</label>
+                      <select
+                        id="farmer-callback-lang"
+                        value={callbackLang}
+                        onChange={(e) => setCallbackLang(e.target.value as CallbackLangPref)}
+                        style={{
+                          minHeight: 44,
+                          padding: '10px 12px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border-strong)',
+                          background: 'var(--bg-surface)',
+                          color: 'var(--ink-primary)',
+                          fontFamily: 'inherit',
+                          fontSize: '0.9375rem',
+                        }}
+                      >
+                        <option value="auto">{t.langAuto}</option>
+                        <option value="id">{t.langId}</option>
+                        <option value="en">{t.langEn}</option>
+                      </select>
+                      {phoneInput.trim() && (
+                        <span className="figure-note">
+                          {t.detectedPrefix}{' '}
+                          <strong>
+                            {effectiveCallbackLang === 'en' ? 'English (en-US)' : 'Bahasa Indonesia (id-ID)'}
+                          </strong>
+                        </span>
+                      )}
+                    </div>
                     <button type="submit" className="btn-primary" disabled={calling}>
-                      {calling ? 'Menghubungi...' : 'Minta ditelepon sekarang'}
+                      {calling ? t.callbackCalling : t.callbackBtn}
                     </button>
                   </form>
                 </div>
