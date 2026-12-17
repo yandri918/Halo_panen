@@ -16,7 +16,7 @@ In Indonesia's smallholder agricultural supply chain, many farmers prefer callin
 
 **Halo Panen** answers incoming farmer calls (and supports outbound test calls and SMS) through **Twilio Conversation Relay**, powered by **Gemini** (`gemini-3.5-flash-lite`) with strict backend tool calling:
 
-1. **Farmer calls or messages** (`+16067157217` or `/petani`): states name, commodity (*Cabai Merah Keriting*), quantity, readiness date, and delivery preference (self-delivery or pickup).
+1. **Farmer calls or messages** (`+16067157217` or `/petani`): speaks in Indonesian or English, states name, commodity (across 8 active vegetable commodities including *Cabai Merah Keriting*, *Cabai Rawit Merah*, *Bawang Merah*, *Tomat*, *Kentang*, *Wortel*, *Kol / Kubis*, and *Buncis*), quantity, readiness date, and delivery preference (self-delivery or pickup).
 2. **Deterministic unit normalization:** Converts unambiguous Indonesian units (`kuintal` -> `100 kg`) and explicitly asks for per-unit weight on ambiguous containers (`karung`, `peti`).
 3. **Rule-based negotiation:** All price quotes come from a deterministic backend rule engine (`apps/backend/src/domain/pricing-engine.ts`) using buyer-approved policies in PostgreSQL. The AI agent never invents prices and never reveals the buyer's internal maximum price ceiling or target margin.
 4. **Explicit confirmation & atomic capacity locking:** Before saving an offer, the agent reads back the quantity, price per kg, estimated total, delivery mode, date, and quality criteria. Upon explicit farmer confirmation, PostgreSQL locks the active purchase requirement row (`SELECT ... FOR UPDATE`), validates remaining volume and budget with idempotency keys, and holds capacity (`PENDING_APPROVAL`). Requests above policy limits are logged as `EXCEPTION_REQUESTED` without holding capacity.
@@ -31,8 +31,8 @@ Farmer (Phone / SMS / /petani)
        |
        v
 Twilio Voice (+16067157217)
-  |-- POST /twilio/voice ----------> TwiML <Connect><ConversationRelay language="id-ID" />
-  |-- WSS  /ws/conversation-relay -> Fastify WebSocket + Gemini SSE Streaming + 7 PRD Tools
+  |-- POST /twilio/voice ----------> TwiML <Connect><ConversationRelay language="id-ID | en-US" />
+  |-- WSS  /ws/conversation-relay -> Fastify WebSocket + Gemini SSE Streaming + 8 PRD Tools
   |-- POST /twilio/sms ------------> TwiML <Message> (same Gemini + Rule Engine)
                                               |
                                               v
@@ -48,8 +48,8 @@ Twilio Voice (+16067157217)
 ```
 
 ### How Twilio Is Used
-- **Twilio Voice & Conversation Relay (`/twilio/voice`, `/ws/conversation-relay`):** Handles real-time two-way Indonesian voice calls (`id-ID`, `Google` TTS, `Deepgram nova-2-general` ASR, `interruptible="true"` barge-in). Gemini responses stream token-by-token (`last: false` -> `last: true`) to minimize time-to-first-audio.
-- **Twilio Outbound Voice API (`POST /api/calls/outbound`):** Lets judges and testers outside the US trigger an outbound call from `+16067157217` directly to their phone from the dashboard or `/petani`.
+- **Twilio Voice & Conversation Relay (`/twilio/voice`, `/ws/conversation-relay`):** Handles real-time two-way bilingual voice calls in Indonesian (`id-ID`) and English (`en-US`) with `Google` TTS, `Deepgram nova-2-general` ASR, and `interruptible="true"` barge-in. Gemini responses stream token-by-token (`last: false` -> `last: true`) to minimize time-to-first-audio.
+- **Twilio Outbound Voice API (`POST /api/calls/outbound`):** Lets judges and testers outside the US trigger a rate-limited outbound call (with language selection `auto`/`id`/`en`) from `+16067157217` directly to their phone from the dashboard or `/petani`.
 - **Twilio Programmable SMS (`POST /twilio/sms`):** Lets farmers negotiate and submit offers via SMS using the same rule engine and PostgreSQL persistence.
 
 ---
@@ -61,7 +61,7 @@ Twilio Voice (+16067157217)
 ### Option 1: Live Phone Call (Inbound or Outbound)
 1. **Inbound (US callers):** Dial `+1 (606) 715-7217` directly.
 2. **Outbound (International callers):** Open https://halo-panen-app-production.up.railway.app/petani (or open the Buyer Dashboard -> **03. Simulasi & Telepon**), enter your phone number in E.164 format (for example `+1...`, `+62...`, `+81...`), and click **Minta ditelepon sekarang** / **Panggil nomor ini**.
-3. Speak in Indonesian to offer *Cabai Merah Keriting* (for example: *"Halo, saya Pak Budi, mau jual cabai merah keriting 100 kilo, antar sendiri besok"*), negotiate, and confirm when the agent reads back the summary.
+3. Speak in Indonesian or English to offer any of the 8 supported vegetable commodities (for example: *"Halo, saya Pak Budi, mau jual cabai merah keriting 100 kilo, antar sendiri besok"* or *"Hello, I am Budi, I want to sell 100 kg of tomatoes, self-delivery tomorrow"*), negotiate, and confirm when the agent reads back the summary.
 4. Open https://halo-panen-app-production.up.railway.app (**01. Meja Keputusan**) to see the confirmed offer appear in real time, then accept or reject it and observe remaining capacity update atomically.
 
 ### Option 2: Text Simulator & Public Farmer Chat (No Phone Required)
@@ -78,12 +78,14 @@ hackathon_project/
 │   ├── backend/
 │   │   ├── db/migrations/
 │   │   │   ├── 001_initial_schema.sql      # Core PostgreSQL schema (13 tables)
-│   │   │   └── 002_policy_calc_fields.sql  # Policy cost-calculation fields
+│   │   │   ├── 002_policy_calc_fields.sql  # Policy cost-calculation fields
+│   │   │   └── 003_nullable_observed_date.sql # Allow NULL observed_date for unknown source dates
 │   │   └── src/
 │   │       ├── db/                         # Pool, migration runner, atomic repository
 │   │       ├── domain/                     # Unit normalization, pricing rule engine, tests
 │   │       ├── market/                     # Web scraper/parser, anomaly validator, tests
-│   │       ├── voice/                      # Gemini SSE streaming orchestrator & 7 tools
+│   │       ├── voice/                      # Gemini SSE streaming orchestrator & tools
+│   │       ├── security.ts                 # SSRF guard, Twilio signature check, rate limiter
 │   │       └── index.ts                    # Fastify HTTP/WS server & static hosting
 │   └── web/
 │       └── src/
@@ -142,7 +144,7 @@ hackathon_project/
 
 ## Honest MVP Limitations
 
-- **Indonesian voice focus:** The voice agent currently operates in Indonesian (`id-ID`). English conversation mode for non-Indonesian speakers is planned as P1.
+- **Bilingual voice (`ID/EN`) & 8 vegetable commodities:** Voice, SMS, and web chat support Indonesian (`id-ID`) and English (`en-US`) across 8 vegetable commodities (*Cabai Merah Keriting*, *Cabai Rawit Merah*, *Bawang Merah*, *Tomat*, *Kentang*, *Wortel*, *Kol / Kubis*, *Buncis*). Regional Indonesian dialects (e.g., Javanese, Sundanese) are not yet supported.
 - **Official `.go.id` price portals:** Some Indonesian government price portals (such as Bapanas Panel Harga Pangan and BI PIHPS) restrict or time out on requests from non-Indonesian cloud IPs. Halo Panen's importer (`POST /api/market/sync`) supports scraping any globally accessible public JSON/HTML source, logs failures in `import_runs` without overwriting valid data, and provides a transparent sourced manual import fallback (`POST /api/market/import`).
 - **Demo dataset & authentication:** The live hackathon environment runs in `DEMO_MODE=true` with synthetic demo data and without multi-tenant operator login so judges can inspect every flow immediately.
 - **No payment settlement:** Accepted offers are `ACCEPTED_CONDITIONAL` pending physical weighing and quality inspection upon delivery.

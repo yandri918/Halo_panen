@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { FarmerPortal } from './FarmerPortal';
+import { parseJsonSafe } from './http';
 
 type ViewId = 'summary' | 'offers' | 'market' | 'policy' | 'voice';
 type ThemeMode = 'light' | 'dark';
@@ -57,6 +58,7 @@ interface CommoditySummaryItem {
 
 interface DashboardSummary {
   isDemoData: boolean;
+  twilioPhoneNumber?: string;
   selectedCommodityCode?: string;
   organization: {
     name: string;
@@ -158,9 +160,10 @@ const statusMeta = (status: string) => {
 
 export function App() {
   const isFarmerRoute = window.location.pathname.startsWith('/petani');
-  if (isFarmerRoute) {
-    return <FarmerPortal />;
-  }
+  return isFarmerRoute ? <FarmerPortal /> : <BuyerDashboard />;
+}
+
+function BuyerDashboard() {
   const [activeView, setActiveView] = useState<ViewId>('summary');
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = window.localStorage.getItem('halo-panen-theme');
@@ -289,18 +292,20 @@ export function App() {
       const response = await fetch(
         `/api/dashboard/summary?commodity=${encodeURIComponent(commodityCode)}`
       );
-      if (!response.ok) {
-        throw new Error(`Server mengembalikan status ${response.status}.`);
+      const json = await parseJsonSafe<DashboardSummary & { error?: string }>(response);
+      if (!response.ok || !json) {
+        throw new Error(json?.error || `Server mengembalikan status ${response.status}.`);
       }
-      const json = (await response.json()) as DashboardSummary;
       setData(json);
       if (json.selectedCommodityCode) {
         setSelectedCommodity(json.selectedCommodityCode);
       }
       syncPolicyForm(json);
-    } catch {
+    } catch (err) {
       setError(
-        'Tidak dapat terhubung ke backend Halo Panen pada port 4010. Jalankan "npm run dev:backend" lalu muat ulang halaman ini.'
+        err instanceof Error && err.message && !err.message.includes('Failed to fetch')
+          ? err.message
+          : 'Tidak dapat terhubung ke backend Halo Panen pada port 4010. Jalankan "npm run dev:backend" lalu muat ulang halaman ini.'
       );
     } finally {
       setLoading(false);
@@ -324,9 +329,11 @@ export function App() {
           note: decisionNote.trim() || undefined,
         }),
       });
-      const json = (await response.json()) as DashboardSummary & { error?: string };
-      if (!response.ok) {
-        throw new Error(json.error || 'Gagal menyimpan keputusan penawaran.');
+      const json = await parseJsonSafe<DashboardSummary & { error?: string }>(response);
+      if (!response.ok || !json) {
+        throw new Error(
+          json?.error || `Gagal menyimpan keputusan penawaran (HTTP ${response.status}).`
+        );
       }
       setData(json);
       setFeedback({
@@ -358,9 +365,11 @@ export function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...policyForm, commodityCode: selectedCommodity }),
       });
-      const json = (await response.json()) as DashboardSummary & { error?: string };
-      if (!response.ok) {
-        throw new Error(json.error || 'Gagal mengaktifkan versi kebijakan baru.');
+      const json = await parseJsonSafe<DashboardSummary & { error?: string }>(response);
+      if (!response.ok || !json) {
+        throw new Error(
+          json?.error || `Gagal mengaktifkan versi kebijakan baru (HTTP ${response.status}).`
+        );
       }
       setData(json);
       syncPolicyForm(json);
@@ -383,8 +392,10 @@ export function App() {
     setFeedback(null);
     try {
       const response = await fetch('/api/demo/reset', { method: 'POST' });
-      if (!response.ok) throw new Error('Gagal mereset data demo.');
-      const json = (await response.json()) as DashboardSummary;
+      const json = await parseJsonSafe<DashboardSummary & { error?: string }>(response);
+      if (!response.ok || !json) {
+        throw new Error(json?.error || `Gagal mereset data demo (HTTP ${response.status}).`);
+      }
       setData(json);
       syncPolicyForm(json);
       setOfferFilter('ALL');
@@ -417,9 +428,11 @@ export function App() {
           status: reqForm.status,
         }),
       });
-      const json = (await response.json()) as DashboardSummary & { error?: string };
-      if (!response.ok) {
-        throw new Error(json.error || 'Gagal memperbarui kuota dan anggaran pembelian.');
+      const json = await parseJsonSafe<DashboardSummary & { error?: string }>(response);
+      if (!response.ok || !json) {
+        throw new Error(
+          json?.error || `Gagal memperbarui kuota dan anggaran pembelian (HTTP ${response.status}).`
+        );
       }
       setData(json);
       syncPolicyForm(json);
@@ -457,15 +470,17 @@ export function App() {
           language: simLang,
         }),
       });
-      const json = (await response.json()) as {
+      const json = await parseJsonSafe<{
         sessionId?: string;
         replyText?: string;
         toolTrace?: Array<{ tool: string; summary: string }>;
         summary?: DashboardSummary;
         error?: string;
-      };
-      if (!response.ok || !json.replyText) {
-        throw new Error(json.error || 'Gagal mendapatkan respons agen suara.');
+      }>(response);
+      if (!response.ok || !json?.replyText) {
+        throw new Error(
+          json?.error || `Gagal mendapatkan respons agen suara (HTTP ${response.status}).`
+        );
       }
       if (json.sessionId) setSimSessionId(json.sessionId);
       if (json.summary) setData(json.summary);
@@ -498,15 +513,17 @@ export function App() {
           language: outboundLang,
         }),
       });
-      const json = (await response.json()) as {
+      const json = await parseJsonSafe<{
         callSid?: string;
         status?: string;
         from?: string;
         language?: 'id' | 'en';
         error?: string;
-      };
-      if (!response.ok) {
-        throw new Error(json.error || 'Gagal memulai panggilan keluar Twilio.');
+      }>(response);
+      if (!response.ok || !json) {
+        throw new Error(
+          json?.error || `Gagal memulai panggilan keluar Twilio (HTTP ${response.status}).`
+        );
       }
       setFeedback({
         kind: 'success',
@@ -537,15 +554,18 @@ export function App() {
           marketLevel: scrapeLevel,
         }),
       });
-      const json = (await response.json()) as {
+      const json = await parseJsonSafe<{
         ok?: boolean;
         error?: string;
         validated?: { priceIdr: number; validationStatus: string; validationReason?: string };
         summary?: DashboardSummary;
-      };
-      if (json.summary) setData(json.summary);
-      if (!response.ok || json.ok === false) {
-        throw new Error(json.error || 'Scraping gagal; data valid terakhir tetap dipertahankan.');
+      }>(response);
+      if (json?.summary) setData(json.summary);
+      if (!response.ok || !json || json.ok === false) {
+        throw new Error(
+          json?.error ||
+            `Scraping gagal; data valid terakhir tetap dipertahankan (HTTP ${response.status}).`
+        );
       }
       setFeedback({
         kind: 'success',
@@ -579,13 +599,15 @@ export function App() {
           priceIdr: Number(manualPrice),
         }),
       });
-      const json = (await response.json()) as {
+      const json = await parseJsonSafe<{
         error?: string;
         validated?: { priceIdr: number; validationStatus: string; validationReason?: string };
         summary?: DashboardSummary;
-      };
-      if (!response.ok) {
-        throw new Error(json.error || 'Gagal menyimpan impor harga manual.');
+      }>(response);
+      if (!response.ok || !json) {
+        throw new Error(
+          json?.error || `Gagal menyimpan impor harga manual (HTTP ${response.status}).`
+        );
       }
       if (json.summary) setData(json.summary);
       setFeedback({
@@ -1127,7 +1149,7 @@ export function App() {
                   <aside className="panel" aria-label="Panggilan keluar Twilio">
                     <h2 className="panel-title">Uji Telepon Nyata (Twilio)</h2>
                     <p className="panel-desc">
-                      Panggilan keluar menggunakan nomor Twilio +16067157217 dan Conversation Relay bilingual (otomatis +62 Bahasa Indonesia, negara lain English).
+                      Panggilan keluar menggunakan nomor Twilio {data.twilioPhoneNumber || '+16067157217'} dan Conversation Relay bilingual (otomatis +62 Bahasa Indonesia, negara lain English).
                     </p>
                     <form onSubmit={handleOutboundCall} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                       <div className="field">

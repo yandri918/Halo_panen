@@ -47,6 +47,7 @@ export interface AgentSession {
   callSessionId?: string;
   language: SupportedLanguage;
   contextSummary?: string;
+  contextLoadedAt?: number;
   stage: ConversationStage;
   summaryCompleted: boolean;
   lastUserUtterance: string;
@@ -54,6 +55,22 @@ export interface AgentSession {
   history: GeminiContent[];
   turnCount: number;
   lastToolTrace: Array<{ tool: string; summary: string }>;
+}
+
+const CONTEXT_REFRESH_TTL_MS = 60_000;
+const MAX_HISTORY_ENTRIES = 24;
+
+function trimSessionHistory(session: AgentSession): void {
+  if (session.history.length <= MAX_HISTORY_ENTRIES) return;
+  let sliced = session.history.slice(-MAX_HISTORY_ENTRIES);
+  // Keep valid Gemini turn structure: start on a plain user text turn, never a dangling functionResponse or model turn
+  while (
+    sliced.length > 0 &&
+    (sliced[0]!.role !== 'user' || sliced[0]!.parts.some((p) => Boolean(p.functionResponse)))
+  ) {
+    sliced = sliced.slice(1);
+  }
+  session.history = sliced;
 }
 
 const DISQUALIFYING_CONFIRM_PATTERN =
@@ -307,8 +324,16 @@ export function createAgentSession(
  * Pre-loads non-sensitive requirement and market context so Gemini avoids redundant
  * round-trip tool calls on the opening turns of a phone call.
  */
-export async function preloadSessionContext(session: AgentSession): Promise<void> {
-  if (session.contextSummary) return;
+export async function preloadSessionContext(
+  session: AgentSession,
+  forceRefresh = false
+): Promise<void> {
+  const isFresh =
+    Boolean(session.contextSummary) &&
+    typeof session.contextLoadedAt === 'number' &&
+    Date.now() - session.contextLoadedAt < CONTEXT_REFRESH_TTL_MS;
+  if (!forceRefresh && isFresh) return;
+
   const summary = await getDashboardSummary();
   if (session.language === 'en') {
     const listLines = summary.commodities.map((c) => {
@@ -319,6 +344,7 @@ export async function preloadSessionContext(session: AgentSession): Promise<void
       `Active vegetable commodities today (${new Date().toISOString().slice(0, 10)}). Never silently equate different chili varieties:`,
       ...listLines,
     ].join('\n');
+    session.contextLoadedAt = Date.now();
     return;
   }
   const listLines = summary.commodities.map(
@@ -329,6 +355,7 @@ export async function preloadSessionContext(session: AgentSession): Promise<void
     `Konteks komoditas sayuran aktif hari ini (${new Date().toISOString().slice(0, 10)}), jangan pernah menyamakan jenis cabai berbeda secara diam-diam:`,
     ...listLines,
   ].join('\n');
+  session.contextLoadedAt = Date.now();
 }
 
 function normalizeReadyDate(raw: unknown): string {
@@ -509,6 +536,8 @@ async function executeTool(
 
       if (confirmRes.confirmed) {
         session.stage = 'CONFIRMED';
+        session.contextSummary = undefined;
+        session.contextLoadedAt = undefined;
       }
       return confirmRes;
     }
@@ -533,7 +562,7 @@ export async function runAgentTurnStream(
 }> {
   const apiKey = process.env.LLM_API_KEY;
   const model = process.env.LLM_MODEL || 'gemini-3.5-flash-lite';
-  if (!apiKey || apiKey === 'your_llm_api_key') {
+  if (!apiKey || apiKey === 'your_llm_api_key' || apiKey === 'your_gemini_api_key') {
     throw new Error('LLM_API_KEY belum dikonfigurasi di .env');
   }
 
@@ -548,6 +577,7 @@ export async function runAgentTurnStream(
   session.lastUserUtterance = userUtterance;
   session.lastToolTrace = [];
   session.history.push({ role: 'user', parts: [{ text: userUtterance }] });
+  trimSessionHistory(session);
 
   const baseInstruction =
     session.language === 'en' ? SYSTEM_INSTRUCTION_EN : SYSTEM_INSTRUCTION_ID;
@@ -557,13 +587,16 @@ export async function runAgentTurnStream(
 
   const streamEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
-  )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+  )}:streamGenerateContent?alt=sse`;
 
   for (let hop = 0; hop < 5; hop++) {
     const llmStart = Date.now();
     const response = await fetch(streamEndpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       signal,
       body: JSON.stringify({
         system_instruction: { parts: [{ text: systemText }] },
@@ -601,9 +634,14 @@ export async function runAgentTurnStream(
         const payload = line.slice(5).trim();
         if (!payload || payload === '[DONE]') continue;
 
-        const chunk = JSON.parse(payload) as {
-          candidates?: Array<{ content?: GeminiContent }>;
-        };
+        let chunk: { candidates?: Array<{ content?: GeminiContent }> };
+        try {
+          chunk = JSON.parse(payload) as {
+            candidates?: Array<{ content?: GeminiContent }>;
+          };
+        } catch {
+          continue;
+        }
         const parts = chunk.candidates?.[0]?.content?.parts ?? [];
         for (const part of parts) {
           if (part.text) {
@@ -631,6 +669,7 @@ export async function runAgentTurnStream(
     }
     if (hopParts.length > 0) {
       session.history.push({ role: 'model', parts: hopParts });
+      trimSessionHistory(session);
     }
 
     if (functionCalls.length === 0) {
@@ -688,6 +727,7 @@ export async function runAgentTurnStream(
     });
 
     session.history.push({ role: 'user', parts: toolResponseParts });
+    trimSessionHistory(session);
   }
 
   const fallback =

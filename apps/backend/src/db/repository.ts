@@ -37,6 +37,7 @@ export interface CommoditySummaryItem {
 
 export interface DashboardSummary {
   isDemoData: boolean;
+  twilioPhoneNumber: string;
   selectedCommodityCode: string;
   organization: {
     name: string;
@@ -571,6 +572,50 @@ export async function releaseExpiredReservations(existingClient?: PoolClient): P
   return expiredRes.rowCount ?? 0;
 }
 
+const INDONESIAN_MONTHS = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+function formatIndonesianPeriod(periodStart: string, periodEnd: string): string {
+  const parseDate = (iso: string) => {
+    const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const monthIdx = Number(match[2]) - 1;
+    const day = Number(match[3]);
+    const monthName = INDONESIAN_MONTHS[monthIdx];
+    if (!monthName || !Number.isFinite(day) || !Number.isFinite(year)) return null;
+    return { day, monthIdx, monthName, year };
+  };
+
+  const s = parseDate(periodStart);
+  const e = parseDate(periodEnd);
+  if (!s || !e) {
+    return `${periodStart} sampai ${periodEnd}`;
+  }
+  if (s.year === e.year && s.monthIdx === e.monthIdx && s.day === e.day) {
+    return `${s.day} ${s.monthName} ${s.year}`;
+  }
+  if (s.year === e.year && s.monthIdx === e.monthIdx) {
+    return `${s.day} sampai ${e.day} ${e.monthName} ${e.year}`;
+  }
+  if (s.year === e.year) {
+    return `${s.day} ${s.monthName} sampai ${e.day} ${e.monthName} ${e.year}`;
+  }
+  return `${s.day} ${s.monthName} ${s.year} sampai ${e.day} ${e.monthName} ${e.year}`;
+}
+
 export async function getDashboardSummary(rawCommodityCode?: string): Promise<DashboardSummary> {
   await ensureDemoSeeded();
   await releaseExpiredReservations();
@@ -584,7 +629,8 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
   const org = orgRes.rows[0];
 
   const allReqRes = await pool.query(
-    `SELECT pr.id, pr.commodity_code, c.standard_name, pr.target_kg, pr.budget_idr, pr.status,
+    `SELECT pr.id, pr.commodity_code, c.standard_name, pr.period_start::text AS period_start,
+            pr.period_end::text AS period_end, pr.target_kg, pr.budget_idr, pr.status,
             pp.initial_price_idr, pp.self_delivery_bonus_idr, pp.quality_criteria,
             COALESCE(SUM(CASE WHEN cr.status = 'ALLOCATED' THEN cr.quantity_kg ELSE 0 END), 0)::float8 AS approved_kg,
             COALESCE(SUM(CASE WHEN cr.status = 'HELD' THEN cr.quantity_kg ELSE 0 END), 0)::float8 AS held_kg,
@@ -595,7 +641,8 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
      JOIN purchase_policies pp ON pp.requirement_id = pr.id AND pp.is_active = TRUE
      LEFT JOIN capacity_reservations cr ON cr.requirement_id = pr.id
      WHERE pr.organization_id = $1
-     GROUP BY pr.id, pr.commodity_code, c.standard_name, pr.target_kg, pr.budget_idr, pr.status,
+     GROUP BY pr.id, pr.commodity_code, c.standard_name, pr.period_start, pr.period_end,
+              pr.target_kg, pr.budget_idr, pr.status,
               pp.initial_price_idr, pp.self_delivery_bonus_idr, pp.quality_criteria`,
     [DEMO_ORG_ID]
   );
@@ -693,11 +740,13 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
     `SELECT o.id, pr.commodity_code, c.standard_name AS commodity_name,
             f.name AS farmer_name, f.location, o.quantity_kg::float8 AS quantity_kg,
             o.price_per_kg_idr, o.transport_mode, o.status, o.ready_date::text AS ready_date,
-            o.quality_notes, o.exception_reason
+            o.quality_notes, o.exception_reason,
+            COALESCE(q.policy_version, 1)::int AS policy_version
      FROM offers o
      JOIN farmers f ON f.id = o.farmer_id
      JOIN purchase_requirements pr ON pr.id = o.requirement_id
      JOIN commodities c ON c.code = pr.commodity_code
+     LEFT JOIN quotes q ON q.id = o.quote_id
      WHERE o.organization_id = $1 AND o.status <> 'DRAFT'
      ORDER BY o.created_at DESC`,
     [DEMO_ORG_ID]
@@ -721,6 +770,8 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
 
   return {
     isDemoData: Boolean(org.is_demo),
+    twilioPhoneNumber:
+      process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_VOICE_NUMBER || '+16067157217',
     selectedCommodityCode: selectedCode,
     organization: {
       name: org.name,
@@ -732,7 +783,7 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
       id: activeReqRow.id,
       commodityCode: selectedCode,
       commodityName: activeReqRow.standard_name,
-      periodLabel: '12 sampai 14 Desember 2026',
+      periodLabel: formatIndonesianPeriod(activeReqRow.period_start, activeReqRow.period_end),
       targetKg,
       approvedKg,
       heldKg,
@@ -785,7 +836,7 @@ export async function getDashboardSummary(rawCommodityCode?: string): Promise<Da
       transportMode: row.transport_mode,
       status: row.status,
       readyDate: row.ready_date,
-      policyVersion: Number(pol.version),
+      policyVersion: Number(row.policy_version ?? 1),
       summary: row.quality_notes ?? '',
       exceptionReason: row.exception_reason ?? undefined,
     })),
@@ -997,6 +1048,11 @@ export async function activateNewPolicy(input: {
 
   try {
     await client.query('BEGIN');
+
+    await client.query(
+      'SELECT id FROM purchase_requirements WHERE id = $1 FOR UPDATE',
+      [seed.reqId]
+    );
 
     const latestRes = await client.query(
       'SELECT COALESCE(MAX(version), 0)::int AS max_ver FROM purchase_policies WHERE requirement_id = $1',

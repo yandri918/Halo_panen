@@ -5,7 +5,7 @@ import {
   markReadbackInterrupted,
 } from './agent.js';
 import { runMigrations } from '../db/migrate.js';
-import { pool } from '../db/pool.js';
+import { getDatabaseUrl, pool } from '../db/pool.js';
 import {
   calculateOfferForAgent,
   confirmOfferForAgent,
@@ -16,6 +16,36 @@ import {
   resetDemoData,
   updatePurchaseRequirement,
 } from '../db/repository.js';
+
+const LOCAL_DB_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', 'postgres']);
+
+function isSafeTestDatabase(): { safe: boolean; reason?: string } {
+  if (process.env.TEST_DATABASE_URL) {
+    return { safe: true };
+  }
+  try {
+    const url = new URL(getDatabaseUrl());
+    const host = url.hostname.toLowerCase();
+    if (LOCAL_DB_HOSTS.has(host)) {
+      return { safe: true };
+    }
+    return {
+      safe: false,
+      reason: `Skipping DB-mutating tests: DATABASE_URL points to non-local host "${host}". Set TEST_DATABASE_URL to run against a dedicated test database.`,
+    };
+  } catch {
+    return {
+      safe: false,
+      reason: 'Skipping DB-mutating tests: DATABASE_URL is missing or invalid.',
+    };
+  }
+}
+
+const dbSafety = isSafeTestDatabase();
+if (!dbSafety.safe && dbSafety.reason) {
+  console.warn(`[confirmation.test.ts] ${dbSafety.reason}`);
+}
+const describeDb = dbSafety.safe ? describe : describe.skip;
 
 describe('R-05 & R-06: Strict Confirmation Classifier & Interrupt Invalidation', () => {
   it('accepts only unambiguous affirmative confirmations', () => {
@@ -47,7 +77,7 @@ describe('R-05 & R-06: Strict Confirmation Classifier & Interrupt Invalidation',
   });
 });
 
-describe('P0-2, R-07 & R-08: Atomic Validation, Expiry Guard & True Concurrency', () => {
+describeDb('P0-2, R-07 & R-08: Atomic Validation, Expiry Guard & True Concurrency', () => {
   beforeAll(async () => {
     await runMigrations();
     await resetDemoData();

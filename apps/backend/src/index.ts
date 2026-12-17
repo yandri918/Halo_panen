@@ -34,6 +34,15 @@ import {
   runAgentTurnStream,
 } from './voice/agent.js';
 import { getTwilioVoiceConfig, resolveLanguage } from './voice/language.js';
+import {
+  OutboundCallRateLimiter,
+  shouldVerifyTwilioSignature,
+  SsrfBlockedError,
+  TtlSessionMap,
+  validatePublicHttpsUrl,
+  verifyDemoPin,
+  verifyTwilioSignature,
+} from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -44,18 +53,53 @@ const HOST =
 const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL ?? `http://localhost:${PORT}`;
 const DEMO_MODE = (process.env.DEMO_MODE ?? 'true') === 'true';
 
-const simulatorSessions = new Map<string, AgentSession>();
-const smsSessions = new Map<string, AgentSession>();
-const publicChatSessions = new Map<string, AgentSession>();
+const SESSION_TTL_MS = 30 * 60 * 1000;
+const SESSION_MAX_ENTRIES = 500;
+
+const simulatorSessions = new TtlSessionMap<AgentSession>(SESSION_TTL_MS, SESSION_MAX_ENTRIES);
+const smsSessions = new TtlSessionMap<AgentSession>(SESSION_TTL_MS, SESSION_MAX_ENTRIES);
+const publicChatSessions = new TtlSessionMap<AgentSession>(SESSION_TTL_MS, SESSION_MAX_ENTRIES);
+
+const outboundRateLimiter = new OutboundCallRateLimiter({
+  perIpLimit: Number(process.env.OUTBOUND_RATE_LIMIT_PER_IP ?? 3) || 3,
+  dailyCap: Number(process.env.OUTBOUND_DAILY_CAP ?? 25) || 25,
+});
 
 const app = Fastify({
+  trustProxy: true,
   logger: {
     level: 'info',
-    redact: ['req.headers.authorization', 'req.body.From', 'req.body.Caller', 'req.body.toNumber'],
+    redact: [
+      'req.headers.authorization',
+      'req.headers["x-demo-pin"]',
+      'req.body.From',
+      'req.body.Caller',
+      'req.body.toNumber',
+      'req.body.pin',
+    ],
   },
 });
 
-await app.register(cors, { origin: true });
+let productionAllowedOrigin: string | null = null;
+if (process.env.NODE_ENV === 'production' && process.env.PUBLIC_BASE_URL) {
+  try {
+    productionAllowedOrigin = new URL(process.env.PUBLIC_BASE_URL).origin;
+  } catch {
+    productionAllowedOrigin = null;
+  }
+}
+
+await app.register(cors, {
+  origin: productionAllowedOrigin
+    ? (origin, cb) => {
+        if (!origin || origin === productionAllowedOrigin) {
+          cb(null, true);
+          return;
+        }
+        cb(null, false);
+      }
+    : true,
+});
 await app.register(websocket);
 
 // Parse Twilio webhook payloads (application/x-www-form-urlencoded)
@@ -93,6 +137,20 @@ app.get('/api/dashboard/summary', async (request) => {
   return getDashboardSummary(query.commodity);
 });
 
+function mapPublicCommodities(summary: Awaited<ReturnType<typeof getDashboardSummary>>) {
+  return summary.commodities.map((c) => ({
+    code: c.code,
+    name: c.name,
+    remainingKg: c.remainingKg,
+    selfDeliveryBonusIdr: c.selfDeliveryBonusIdr,
+    qualityCriteria: c.qualityCriteria,
+    marketPriceIdr: c.marketPriceIdr,
+    observedDate: c.observedDate,
+    source: c.source,
+    validationStatus: c.validationStatus,
+  }));
+}
+
 // Public farmer-safe endpoint: never exposes internal maxPriceIdr, margin, or other farmers' offers
 app.get('/api/public/info', async () => {
   const summary = await getDashboardSummary();
@@ -100,24 +158,14 @@ app.get('/api/public/info', async () => {
     isDemoData: summary.isDemoData,
     organizationName: summary.organization.name,
     timezone: summary.organization.timezone,
-    voiceNumber: process.env.TWILIO_VOICE_NUMBER ?? '+16067157217',
+    voiceNumber: summary.twilioPhoneNumber,
     commodityName: summary.requirement.commodityName,
     periodLabel: summary.requirement.periodLabel,
     remainingKg: summary.requirement.remainingKg,
     status: summary.requirement.status,
     qualityCriteria: summary.activePolicy.qualityCriteria,
     selfDeliveryBonusIdr: summary.activePolicy.selfDeliveryBonusIdr,
-    commodities: summary.commodities.map((c) => ({
-      code: c.code,
-      name: c.name,
-      remainingKg: c.remainingKg,
-      selfDeliveryBonusIdr: c.selfDeliveryBonusIdr,
-      qualityCriteria: c.qualityCriteria,
-      marketPriceIdr: c.marketPriceIdr,
-      observedDate: c.observedDate,
-      source: c.source,
-      validationStatus: c.validationStatus,
-    })),
+    commodities: mapPublicCommodities(summary),
     marketReference: {
       source: summary.marketReference.source,
       observedDate: summary.marketReference.observedDate,
@@ -143,6 +191,7 @@ app.post('/api/public/chat', async (request, reply) => {
   } else if (parsed.data.language && session.language !== parsed.data.language) {
     session.language = parsed.data.language;
     session.contextSummary = undefined;
+    session.contextLoadedAt = undefined;
   }
 
   const result = await runAgentTurn(session, parsed.data.message);
@@ -153,6 +202,7 @@ app.post('/api/public/chat', async (request, reply) => {
     language: session.language,
     replyText: result.replyText,
     remainingKg: summary.requirement.remainingKg,
+    commodities: mapPublicCommodities(summary),
   };
 });
 
@@ -165,7 +215,28 @@ function escapeXml(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
+function isValidTwilioRequest(
+  requestUrl: string,
+  body: unknown,
+  signatureHeader: string | string[] | undefined
+): boolean {
+  if (!shouldVerifyTwilioSignature()) {
+    return true;
+  }
+  const authToken = process.env.TWILIO_AUTH_TOKEN ?? '';
+  const fullUrl = `${PUBLIC_BASE_URL.replace(/\/$/, '')}${requestUrl}`;
+  const provided = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
+  const params =
+    body && typeof body === 'object' ? (body as Record<string, string | undefined>) : {};
+  return verifyTwilioSignature(fullUrl, params, authToken, provided);
+}
+
 app.post('/twilio/sms', async (request, reply) => {
+  if (!isValidTwilioRequest(request.url, request.body, request.headers['x-twilio-signature'])) {
+    app.log.warn({ url: request.url }, 'Rejected Twilio SMS webhook with invalid signature');
+    return reply.status(403).send({ error: 'Invalid Twilio signature.' });
+  }
+
   const body = (request.body ?? {}) as { From?: string; Body?: string; MessageSid?: string };
   const from = (body.From ?? '').trim();
   const incomingText = (body.Body ?? '').trim();
@@ -287,6 +358,8 @@ app.post('/api/requirements/update', async (request, reply) => {
 
 app.post('/api/demo/reset', async () => {
   simulatorSessions.clear();
+  smsSessions.clear();
+  publicChatSessions.clear();
   return resetDemoData();
 });
 
@@ -303,6 +376,16 @@ app.post('/api/market/sync', async (request, reply) => {
       error: parsed.error.issues[0]?.message ?? 'Input scraping tidak valid.',
     });
   }
+
+  try {
+    await validatePublicHttpsUrl(parsed.data.url);
+  } catch (err) {
+    if (err instanceof SsrfBlockedError) {
+      return reply.status(400).send({ error: err.message });
+    }
+    return reply.status(400).send({ error: 'URL sumber scraping tidak valid atau diblokir.' });
+  }
+
   return runMarketScrapeSync(parsed.data);
 });
 
@@ -346,6 +429,7 @@ app.post('/api/simulator/chat', async (request, reply) => {
   } else if (parsed.data.language && session.language !== parsed.data.language) {
     session.language = parsed.data.language;
     session.contextSummary = undefined;
+    session.contextLoadedAt = undefined;
   }
 
   const result = await runAgentTurn(session, parsed.data.message);
@@ -367,6 +451,7 @@ const outboundCallSchema = z.object({
     .trim()
     .regex(/^\+[1-9]\d{7,14}$/, 'Gunakan format E.164, misalnya +628123456789 atau +819012345678'),
   language: z.enum(['auto', 'id', 'en']).default('auto'),
+  pin: z.string().trim().max(64).optional(),
 });
 
 app.post('/api/calls/outbound', async (request, reply) => {
@@ -374,6 +459,25 @@ app.post('/api/calls/outbound', async (request, reply) => {
   if (!parsed.success) {
     return reply.status(400).send({
       error: parsed.error.issues[0]?.message ?? 'Format nomor telepon tidak valid.',
+    });
+  }
+
+  const headerPinRaw = request.headers['x-demo-pin'];
+  const providedPin =
+    (Array.isArray(headerPinRaw) ? headerPinRaw[0] : headerPinRaw) ?? parsed.data.pin;
+  if (!verifyDemoPin(process.env.OUTBOUND_DEMO_PIN, providedPin)) {
+    return reply.status(403).send({
+      error: 'PIN demo tidak valid atau belum diisi. / Invalid or missing outbound demo PIN.',
+    });
+  }
+
+  const rateLimit = outboundRateLimiter.checkAndConsume(request.ip);
+  if (!rateLimit.allowed) {
+    if (rateLimit.retryAfterSeconds) {
+      reply.header('Retry-After', String(rateLimit.retryAfterSeconds));
+    }
+    return reply.status(429).send({
+      error: rateLimit.message,
     });
   }
 
@@ -402,26 +506,41 @@ app.post('/api/calls/outbound', async (request, reply) => {
   });
 
   const auth = Buffer.from(`${sid}:${token}`).toString('base64');
-  const twilioRes = await fetch(
-    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${auth}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: body.toString(),
-    }
-  );
+  let twilioRes: Response;
+  try {
+    twilioRes = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    app.log.error({ err }, 'Twilio outbound call request failed');
+    return reply.status(isTimeout ? 504 : 502).send({
+      error: isTimeout
+        ? 'Permintaan ke Twilio melebihi batas waktu (10 detik). Silakan coba lagi.'
+        : 'Gagal menghubungi server Twilio. Silakan coba lagi.',
+    });
+  }
 
-  const twilioJson = (await twilioRes.json()) as {
-    sid?: string;
-    status?: string;
-    message?: string;
-  };
+  const rawText = await twilioRes.text();
+  let twilioJson: { sid?: string; status?: string; message?: string } = {};
+  try {
+    twilioJson = JSON.parse(rawText) as { sid?: string; status?: string; message?: string };
+  } catch {
+    twilioJson = {};
+  }
+
   if (!twilioRes.ok) {
     return reply.status(502).send({
-      error: `Twilio menolak panggilan keluar: ${twilioJson.message ?? twilioRes.status}`,
+      error: `Twilio menolak panggilan keluar: ${twilioJson.message ?? (rawText.slice(0, 160) || twilioRes.status)}`,
     });
   }
 
@@ -473,6 +592,11 @@ app.post('/api/simulator/evaluate-offer', async (request, reply) => {
 });
 
 app.post('/twilio/voice', async (request, reply) => {
+  if (!isValidTwilioRequest(request.url, request.body, request.headers['x-twilio-signature'])) {
+    app.log.warn({ url: request.url }, 'Rejected Twilio Voice webhook with invalid signature');
+    return reply.status(403).send({ error: 'Invalid Twilio signature.' });
+  }
+
   const query = (request.query ?? {}) as { lang?: string };
   const body = (request.body ?? {}) as { From?: string; To?: string; Direction?: string };
   const direction = (body.Direction ?? '').toLowerCase();
@@ -515,6 +639,12 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket, request) => {
   let session: AgentSession | null = null;
   let activeCallSid: string | null = null;
   let activeAbort: AbortController | null = null;
+
+  const safeSend = (payload: string) => {
+    if (socket.readyState === 1) {
+      socket.send(payload);
+    }
+  };
 
   app.log.info({ lang: sessionLang }, 'Conversation Relay WebSocket connected');
 
@@ -564,7 +694,7 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket, request) => {
           msg.voicePrompt,
           (token) => {
             if (!controller.signal.aborted && token) {
-              socket.send(
+              safeSend(
                 JSON.stringify({
                   type: 'text',
                   token,
@@ -577,7 +707,7 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket, request) => {
         );
 
         if (!controller.signal.aborted) {
-          socket.send(
+          safeSend(
             JSON.stringify({
               type: 'text',
               token: '',
@@ -602,7 +732,7 @@ app.get('/ws/conversation-relay', { websocket: true }, (socket, request) => {
         return;
       }
       app.log.error({ err, lang: sessionLang }, 'Failed to handle Conversation Relay message');
-      socket.send(
+      safeSend(
         JSON.stringify({
           type: 'text',
           token: voiceCfg.errorReply,

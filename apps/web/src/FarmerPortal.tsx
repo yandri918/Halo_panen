@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { parseJsonSafe } from './http';
 
 type PortalLang = 'id' | 'en';
 type CallbackLangPref = 'auto' | PortalLang;
@@ -183,15 +184,27 @@ export function FarmerPortal() {
     setError(null);
     try {
       const response = await fetch('/api/public/info');
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+      const json = await parseJsonSafe<PublicFarmerInfo & { error?: string }>(response);
+      if (!response.ok || !json) {
+        throw new Error(json?.error || `HTTP ${response.status}`);
       }
-      const json = (await response.json()) as PublicFarmerInfo;
       setInfo(json);
     } catch {
       setError(COPY[lang].errorLoad);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const refreshInfo = async () => {
+    try {
+      const response = await fetch('/api/public/info');
+      const json = await parseJsonSafe<PublicFarmerInfo>(response);
+      if (response.ok && json) {
+        setInfo(json);
+      }
+    } catch {
+      // Silent background refresh
     }
   };
 
@@ -225,14 +238,14 @@ export function FarmerPortal() {
           language: callbackLang,
         }),
       });
-      const json = (await response.json()) as {
+      const json = await parseJsonSafe<{
         callSid?: string;
         from?: string;
         language?: PortalLang;
         error?: string;
-      };
-      if (!response.ok) {
-        throw new Error(json.error || t.callbackError);
+      }>(response);
+      if (!response.ok || !json) {
+        throw new Error(json?.error || `${t.callbackError} (HTTP ${response.status})`);
       }
       setCallFeedback({
         kind: 'success',
@@ -268,19 +281,51 @@ export function FarmerPortal() {
           language: lang,
         }),
       });
-      const json = (await response.json()) as {
+      const json = await parseJsonSafe<{
         sessionId?: string;
         replyText?: string;
         remainingKg?: number;
+        commodities?: PublicFarmerInfo['commodities'];
+        confirmed?: boolean;
+        offerId?: string;
         error?: string;
-      };
-      if (!response.ok || !json.replyText) {
-        throw new Error(json.error || t.chatError);
+      }>(response);
+      if (!response.ok || !json?.replyText) {
+        throw new Error(json?.error || `${t.chatError} (HTTP ${response.status})`);
       }
       if (json.sessionId) setChatSessionId(json.sessionId);
-      if (typeof json.remainingKg === 'number') {
-        setInfo((prev) => (prev ? { ...prev, remainingKg: json.remainingKg! } : prev));
+
+      const prevRemainingKg = info?.remainingKg;
+      const hasCommodities = Array.isArray(json.commodities);
+      const remainingChanged =
+        typeof json.remainingKg === 'number' &&
+        prevRemainingKg !== undefined &&
+        json.remainingKg !== prevRemainingKg;
+
+      if (hasCommodities || typeof json.remainingKg === 'number') {
+        setInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(typeof json.remainingKg === 'number' ? { remainingKg: json.remainingKg } : {}),
+                ...(hasCommodities ? { commodities: json.commodities } : {}),
+              }
+            : prev
+        );
       }
+
+      if (!hasCommodities) {
+        const looksLikeConfirmation =
+          Boolean(json.confirmed || json.offerId) ||
+          remainingChanged ||
+          /\b(tercatat|dikonfirmasi|konfirmasi|berhasil|confirmed|recorded|submitted|offer\s*id|OFF-[A-Z0-9-]+)\b/i.test(
+            json.replyText
+          );
+        if (looksLikeConfirmation) {
+          void refreshInfo();
+        }
+      }
+
       setMessages((prev) => [...prev, { role: 'agent', text: json.replyText! }]);
     } catch (err) {
       setChatError(err instanceof Error ? err.message : t.chatError);

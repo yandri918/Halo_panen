@@ -1,3 +1,5 @@
+import { validatePublicHttpsUrl } from '../security.js';
+
 export type MarketLevel = 'PRODUCER' | 'WHOLESALE' | 'RETAIL';
 export type ValidationStatus = 'VALID' | 'NEEDS_REVIEW' | 'QUARANTINED' | 'DEMO';
 export type FreshnessStatus = 'FRESH' | 'STALE' | 'UNKNOWN_DATE';
@@ -358,13 +360,36 @@ export async function scrapeAllPublicPrices(input: {
   regionCode: string;
   marketLevel: MarketLevel;
 }): Promise<ParsedPriceObservation[]> {
-  const response = await fetch(input.url, {
-    headers: {
-      'User-Agent': 'HaloPanen-PriceImporter/1.0 (+https://halo-panen-app-production.up.railway.app)',
-      Accept: 'application/json, text/html;q=0.9',
-    },
-    signal: AbortSignal.timeout(12000),
-  });
+  let currentUrl = (await validatePublicHttpsUrl(input.url)).toString();
+  let response: Response | null = null;
+
+  for (let redirectCount = 0; redirectCount <= 3; redirectCount++) {
+    const res = await fetch(currentUrl, {
+      headers: {
+        'User-Agent': 'HaloPanen-PriceImporter/1.0 (+https://halo-panen-app-production.up.railway.app)',
+        Accept: 'application/json, text/html;q=0.9',
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location || redirectCount === 3) {
+        throw new Error(`Terlalu banyak redirect atau lokasi redirect tidak valid (HTTP ${res.status}).`);
+      }
+      const nextUrl = new URL(location, currentUrl).toString();
+      currentUrl = (await validatePublicHttpsUrl(nextUrl)).toString();
+      continue;
+    }
+
+    response = res;
+    break;
+  }
+
+  if (!response) {
+    throw new Error('Gagal menerima respons dari sumber harga.');
+  }
 
   if (!response.ok) {
     throw new Error(`Sumber mengembalikan HTTP ${response.status}`);

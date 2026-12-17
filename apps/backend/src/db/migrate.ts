@@ -36,21 +36,63 @@ async function ensureDatabaseExists(targetUrl: string): Promise<void> {
   }
 }
 
+async function connectTargetClient(targetUrl: string): Promise<pg.Client> {
+  const client = new Client({ connectionString: targetUrl });
+  try {
+    await client.connect();
+    return client;
+  } catch (err) {
+    await client.end().catch(() => {});
+    const pgCode = (err as { code?: string })?.code;
+    if (pgCode === '3D000' && process.env.NODE_ENV !== 'production') {
+      await ensureDatabaseExists(targetUrl);
+      const retryClient = new Client({ connectionString: targetUrl });
+      await retryClient.connect();
+      return retryClient;
+    }
+    throw err;
+  }
+}
+
 export async function runMigrations(): Promise<string[]> {
   const targetUrl = getDatabaseUrl();
-  await ensureDatabaseExists(targetUrl);
+  const client = await connectTargetClient(targetUrl);
 
-  const client = new Client({ connectionString: targetUrl });
-  await client.connect();
   try {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        filename TEXT PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
+    const appliedRes = await client.query<{ filename: string }>(
+      'SELECT filename FROM schema_migrations'
+    );
+    const appliedSet = new Set(appliedRes.rows.map((r) => r.filename));
+
     const files = (await fs.readdir(MIGRATIONS_DIR))
       .filter((f) => f.endsWith('.sql'))
       .sort();
 
     for (const file of files) {
+      if (appliedSet.has(file)) {
+        continue;
+      }
       const sql = await fs.readFile(path.join(MIGRATIONS_DIR, file), 'utf8');
-      await client.query(sql);
-      console.log(`Applied migration: ${file}`);
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query(
+          'INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING',
+          [file]
+        );
+        await client.query('COMMIT');
+        console.log(`Applied migration: ${file}`);
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
     }
 
     const res = await client.query<{ tablename: string }>(
